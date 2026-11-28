@@ -27,3 +27,7 @@ supabase/.temp/
 .cursor/
 .gemini/
 .opencode/
+.vercel/
+.env
+.env.*
+!.env.example

@@ -820,15 +820,18 @@ export default function App() {
   const [otpResendSeconds, setOtpResendSeconds] = useState(0);
   const otpInputRefs = useRef<(HTMLInputElement | null)[]>([]);
   const handleVerifyOtpRef = useRef<() => void>(() => {});
+  const lastOtpEmailRef = useRef<string>('');
+  const lastOtpSentAtRef = useRef<number>(0);
+  const isSendingOtpRef = useRef<boolean>(false);
 
-  // Resend countdown timer (Phase 5.3.2)
+  // Resend countdown timer (Phase 5.3.2) - runs continuously while cooldown is active
   useEffect(() => {
-    if (checkoutStep !== 'otp' || otpResendSeconds <= 0) return;
+    if (otpResendSeconds <= 0) return;
     const timer = setInterval(() => {
       setOtpResendSeconds(prev => (prev > 0 ? prev - 1 : 0));
     }, 1000);
     return () => clearInterval(timer);
-  }, [checkoutStep, otpResendSeconds]);
+  }, [otpResendSeconds]);
 
   // Focus first OTP input when entering OTP verification screen
   useEffect(() => {
@@ -901,12 +904,13 @@ export default function App() {
   };
 
   const handleResendOtp = async () => {
-    if (otpResendSeconds > 0 || isSendingOtp) return;
+    if (otpResendSeconds > 0 || isSendingOtp || isSendingOtpRef.current) return;
     const targetEmail = (checkoutDraft.email || '').trim().toLowerCase();
     if (!targetEmail) {
       setOtpError('No email address found. Please go back to checkout details and re-enter your email.');
       return;
     }
+    isSendingOtpRef.current = true;
     setIsSendingOtp(true);
     setOtpError('');
     try {
@@ -918,12 +922,15 @@ export default function App() {
         setOtpError(res.error?.message || 'Unable to resend verification code. Please try again.');
         return;
       }
+      lastOtpEmailRef.current = targetEmail;
+      lastOtpSentAtRef.current = Date.now();
       setOtpResendSeconds(60);
       notify(`A fresh verification code was sent to ${targetEmail}.`);
     } catch (err) {
       setOtpError(err instanceof Error ? err.message : 'Unable to resend verification code. Please try again.');
     } finally {
       setIsSendingOtp(false);
+      isSendingOtpRef.current = false;
     }
   };
   const [confirmedOrder, setConfirmedOrder] = useState<{
@@ -1063,6 +1070,8 @@ export default function App() {
   };
 
   const clearCheckoutDraft = (userId?: string | null) => {
+    lastOtpEmailRef.current = '';
+    lastOtpSentAtRef.current = 0;
     const targetUserId = userId !== undefined ? userId : authUserIdRef.current;
     setCheckoutDraft({ ...defaultCheckoutDraft });
     clearCheckoutDraftFromStorage(targetUserId);
@@ -3409,6 +3418,8 @@ export default function App() {
       saveCheckoutDraftToStorage(userDraft, verifiedUser.id);
       clearCheckoutDraftFromStorage(null);
       setCheckoutDraft(userDraft);
+      lastOtpEmailRef.current = '';
+      lastOtpSentAtRef.current = 0;
 
       // 9. Show brief success message
       const selectedPayment: PaymentMethod =
@@ -3448,7 +3459,7 @@ export default function App() {
 
   const placeOrder = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (isPlacingOrder || isSendingOtp) return;
+    if (isPlacingOrder || isSendingOtp || isSendingOtpRef.current) return;
 
     // Safeguard: For authenticated customers, wait until saved addresses finish loading
     if (signedIn && addressesLoading) {
@@ -3560,6 +3571,24 @@ export default function App() {
     });
 
     const normalizedEmail = customerEmail.toLowerCase();
+    const elapsedSinceLastOtp = Date.now() - lastOtpSentAtRef.current;
+    const cooldownRemaining = Math.max(
+      otpResendSeconds,
+      lastOtpSentAtRef.current > 0 ? Math.ceil((60000 - elapsedSinceLastOtp) / 1000) : 0
+    );
+
+    // If an OTP was recently sent to this same email and cooldown is still active,
+    // reuse the existing OTP session instead of triggering a 429 rate limit error
+    if (lastOtpEmailRef.current === normalizedEmail && cooldownRemaining > 0) {
+      setOtpResendSeconds(cooldownRemaining);
+      setCheckoutStep('otp');
+      setOtpDigits(['', '', '', '', '', '', '', '']);
+      setOtpError('');
+      notify(`A verification code was already sent to ${normalizedEmail}. Please enter the 8-digit code.`);
+      return;
+    }
+
+    isSendingOtpRef.current = true;
     setIsSendingOtp(true);
     try {
       const res = await sendEmailOtp(normalizedEmail, {
@@ -3568,10 +3597,33 @@ export default function App() {
       });
 
       if (!res.success || res.error) {
+        // If Supabase rejected with 429 rate limit but we know an OTP was recently dispatched
+        // to this exact email, gracefully route user to the OTP screen so they can enter it
+        const errorMsg = res.error?.message || '';
+        const isRateLimit = errorMsg.toLowerCase().includes('rate limit') ||
+          errorMsg.toLowerCase().includes('too many verification requests') ||
+          errorMsg.toLowerCase().includes('security purposes');
+
+        const now = Date.now();
+        const elapsedSinceDispatch = now - lastOtpSentAtRef.current;
+        const isWithinValidCooldown = lastOtpSentAtRef.current > 0 && elapsedSinceDispatch >= 0 && elapsedSinceDispatch < 60000;
+
+        if (isRateLimit && lastOtpEmailRef.current === normalizedEmail && isWithinValidCooldown) {
+          const fallbackRemaining = Math.max(1, Math.ceil((60000 - elapsedSinceDispatch) / 1000));
+          setOtpResendSeconds(fallbackRemaining);
+          setCheckoutStep('otp');
+          setOtpDigits(['', '', '', '', '', '', '', '']);
+          setOtpError('');
+          notify(`A verification code was already sent to ${normalizedEmail}. Please enter the 8-digit code.`);
+          return;
+        }
+
         setCheckoutError(res.error?.message || 'Unable to send verification code. Please check your email and try again.');
         return;
       }
 
+      lastOtpEmailRef.current = normalizedEmail;
+      lastOtpSentAtRef.current = Date.now();
       setCheckoutStep('otp');
       setOtpDigits(['', '', '', '', '', '', '', '']);
       setOtpError('');
@@ -3581,6 +3633,7 @@ export default function App() {
       setCheckoutError(err instanceof Error ? err.message : 'Unable to send verification code. Please try again.');
     } finally {
       setIsSendingOtp(false);
+      isSendingOtpRef.current = false;
     }
   };
   const saveProduct = async (e: FormEvent<HTMLFormElement>) => {
