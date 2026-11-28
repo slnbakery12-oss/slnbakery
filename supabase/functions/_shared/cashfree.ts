@@ -466,6 +466,42 @@ export async function getCashfreeOrder(
 }
 
 /**
+ * Validates the `x-webhook-timestamp` header for Cashfree Webhooks.
+ *
+ * Requirements:
+ * 1. Timestamp must be a non-empty string consisting exclusively of numeric digits.
+ * 2. Represents a valid, safe Unix timestamp in milliseconds.
+ * 3. Does NOT enforce a maximum age (Cashfree preserves original timestamps across retry intervals).
+ * 4. Rejects timestamps positioned more than 5 minutes (300,000 ms) in the future (protects against clock skew / future forgery).
+ */
+export function validateCashfreeWebhookTimestamp(
+  timestamp?: string | null,
+  maxFutureDriftMs = 5 * 60 * 1000
+): { valid: boolean; error?: string; timestampMs?: number } {
+  if (!timestamp || typeof timestamp !== "string") {
+    return { valid: false, error: "Missing webhook timestamp." };
+  }
+
+  const trimmed = timestamp.trim();
+  // Must consist exclusively of numeric digits (Unix epoch milliseconds, typically 13 digits)
+  if (!/^\d+$/.test(trimmed)) {
+    return { valid: false, error: "Webhook timestamp must contain only numeric digits." };
+  }
+
+  const parsedMs = parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsedMs) || parsedMs <= 0) {
+    return { valid: false, error: "Webhook timestamp is not a valid Unix millisecond value." };
+  }
+
+  const now = Date.now();
+  if (parsedMs > now + maxFutureDriftMs) {
+    return { valid: false, error: "Webhook timestamp is too far in the future." };
+  }
+
+  return { valid: true, timestampMs: parsedMs };
+}
+
+/**
  * Validates HMAC-SHA256 signature for Cashfree Webhooks (API v2023-08-01):
  * Cashfree signs webhooks as: Base64( HMAC-SHA256( timestamp + rawBody, secretKey ) )
  * Headers provided by Cashfree: `x-webhook-timestamp` and `x-webhook-signature`.
@@ -508,4 +544,287 @@ export async function verifyCashfreeWebhookSignature(
     console.error("[Cashfree Webhook Signature] Signature verification failed.");
     return false;
   }
+}
+
+/**
+ * Result of exact JSON path extraction with duplicate property detection.
+ */
+export interface JsonPathExtractionResult {
+  value: string | null;
+  hasDuplicateAlongPath: boolean;
+  duplicateKeyName?: string;
+}
+
+/**
+ * Structurally safe JSON tokenizer that extracts the exact string or unquoted literal
+ * value at a specific path (e.g. ["data", "payment", "cf_payment_id"]) from raw JSON text.
+ *
+ * - Parses tokens without converting numbers to IEEE-754 double floats.
+ * - Accurately skips string literals, escape sequences, and nested structures.
+ * - Tracks object property keys and nesting depths to guarantee the target path is strictly matched.
+ * - Detects duplicate property keys anywhere along the target path to prevent parser divergence.
+ */
+export function extractExactJsonPath(rawJson: string, targetPath: string[]): JsonPathExtractionResult {
+  if (typeof rawJson !== "string" || targetPath.length === 0) {
+    return { value: null, hasDuplicateAlongPath: false };
+  }
+
+  let pos = 0;
+  const len = rawJson.length;
+
+  function skipWhitespace() {
+    while (pos < len) {
+      const ch = rawJson.charCodeAt(pos);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+        pos++;
+      } else {
+        break;
+      }
+    }
+  }
+
+  function readString(): string | null {
+    if (rawJson.charCodeAt(pos) !== 34) return null; // '"'
+    pos++;
+    let str = "";
+    while (pos < len) {
+      const ch = rawJson[pos++];
+      if (ch === '\\') {
+        if (pos < len) {
+          const esc = rawJson[pos++];
+          if (esc === '"' || esc === '\\' || esc === '/') str += esc;
+          else if (esc === 'b') str += '\b';
+          else if (esc === 'f') str += '\f';
+          else if (esc === 'n') str += '\n';
+          else if (esc === 'r') str += '\r';
+          else if (esc === 't') str += '\t';
+          else if (esc === 'u') {
+            const uHex = rawJson.slice(pos, pos + 4);
+            pos += 4;
+            str += String.fromCharCode(parseInt(uHex, 16));
+          }
+        }
+      } else if (ch === '"') {
+        return str;
+      } else {
+        str += ch;
+      }
+    }
+    return null;
+  }
+
+  function skipValue() {
+    skipWhitespace();
+    if (pos >= len) return;
+    const ch = rawJson[pos];
+    if (ch === '"') {
+      readString();
+    } else if (ch === '{') {
+      pos++;
+      let depth = 1;
+      let inStr = false;
+      let esc = false;
+      while (pos < len && depth > 0) {
+        const c = rawJson[pos++];
+        if (esc) {
+          esc = false;
+        } else if (c === '\\') {
+          esc = true;
+        } else if (c === '"') {
+          inStr = !inStr;
+        } else if (!inStr) {
+          if (c === '{') depth++;
+          else if (c === '}') depth--;
+        }
+      }
+    } else if (ch === '[') {
+      pos++;
+      let depth = 1;
+      let inStr = false;
+      let esc = false;
+      while (pos < len && depth > 0) {
+        const c = rawJson[pos++];
+        if (esc) {
+          esc = false;
+        } else if (c === '\\') {
+          esc = true;
+        } else if (c === '"') {
+          inStr = !inStr;
+        } else if (!inStr) {
+          if (c === '[') depth++;
+          else if (c === ']') depth--;
+        }
+      }
+    } else {
+      while (pos < len) {
+        const c = rawJson[pos];
+        if (c === ',' || c === '}' || c === ']' || c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+          break;
+        }
+        pos++;
+      }
+    }
+  }
+
+  skipWhitespace();
+  if (rawJson[pos] !== '{') return { value: null, hasDuplicateAlongPath: false };
+  pos++;
+
+  let extractedValue: string | null = null;
+  let hasDuplicate = false;
+  let dupKey: string | undefined = undefined;
+
+  // Each frame in stack tracks:
+  // - targetKey: the expected key at this object level (targetPath[depth]) or null if beyond
+  // - matchedCount: number of times targetKey appeared at this level
+  // - depth: index into targetPath
+  const stack: { targetKey: string | null; matchedCount: number; depth: number }[] = [];
+  stack.push({
+    targetKey: targetPath[0] || null,
+    matchedCount: 0,
+    depth: 0,
+  });
+
+  while (pos < len && stack.length > 0) {
+    skipWhitespace();
+    if (rawJson[pos] === '}') {
+      pos++;
+      stack.pop();
+      continue;
+    }
+    if (rawJson[pos] === ',') {
+      pos++;
+      skipWhitespace();
+    }
+
+    const key = readString();
+    if (key === null) break;
+
+    skipWhitespace();
+    if (rawJson[pos] !== ':') break;
+    pos++;
+    skipWhitespace();
+
+    const currentFrame = stack[stack.length - 1];
+
+    if (currentFrame.targetKey !== null && key === currentFrame.targetKey) {
+      currentFrame.matchedCount++;
+      if (currentFrame.matchedCount > 1) {
+        hasDuplicate = true;
+        if (!dupKey) dupKey = key;
+      }
+
+      const isTerminal = currentFrame.depth === targetPath.length - 1;
+
+      if (isTerminal) {
+        if (rawJson[pos] === '"') {
+          const val = readString();
+          if (currentFrame.matchedCount === 1) extractedValue = val;
+        } else if (rawJson[pos] === '{' || rawJson[pos] === '[') {
+          skipValue();
+        } else {
+          const start = pos;
+          while (pos < len) {
+            const c = rawJson[pos];
+            if (c === ',' || c === '}' || c === ']' || c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+              break;
+            }
+            pos++;
+          }
+          const literal = rawJson.slice(start, pos).trim();
+          if (currentFrame.matchedCount === 1) {
+            extractedValue = literal.length > 0 && literal !== "null" ? literal : null;
+          }
+        }
+      } else {
+        if (rawJson[pos] === '{') {
+          pos++;
+          const nextDepth = currentFrame.depth + 1;
+          stack.push({
+            targetKey: nextDepth < targetPath.length ? targetPath[nextDepth] : null,
+            matchedCount: 0,
+            depth: nextDepth,
+          });
+          continue;
+        } else {
+          skipValue();
+        }
+      }
+    } else {
+      skipValue();
+    }
+  }
+
+  return {
+    value: extractedValue,
+    hasDuplicateAlongPath: hasDuplicate,
+    duplicateKeyName: dupKey,
+  };
+}
+
+/**
+ * Result of validating the gateway order ID against the webhook order ID.
+ */
+export interface ValidateWebhookCfOrderIdResult {
+  valid: boolean;
+  cfOrderId?: string;
+  error?: string;
+  statusCode?: number;
+}
+
+/**
+ * Validates `data.order.cf_order_id` in a raw Cashfree webhook payload:
+ * 1. Extracts the exact value from raw JSON without IEEE-754 floating-point truncation.
+ * 2. Rejects payloads with duplicate keys along ["data", "order", "cf_order_id"].
+ * 3. Rejects missing, null, empty, or malformed IDs.
+ * 4. Optionally compares the exact extracted ID against the database's stored `expectedCfOrderId` and rejects mismatches.
+ * 5. Returns a structured validation result without performing database operations.
+ */
+export function validateWebhookCfOrderId(
+  rawJson: string,
+  expectedCfOrderId?: string
+): ValidateWebhookCfOrderIdResult {
+  if (typeof rawJson !== "string" || !rawJson.trim()) {
+    return {
+      valid: false,
+      error: "Invalid webhook payload: empty request body.",
+      statusCode: 400,
+    };
+  }
+
+  const extraction = extractExactJsonPath(rawJson, ["data", "order", "cf_order_id"]);
+
+  if (extraction.hasDuplicateAlongPath) {
+    return {
+      valid: false,
+      error: `Invalid webhook payload: ambiguous duplicate key '${extraction.duplicateKeyName || "unknown"}' detected.`,
+      statusCode: 400,
+    };
+  }
+
+  const extractedId = extraction.value;
+
+  if (!extractedId || !/^[0-9A-Za-z_-]+$/.test(extractedId)) {
+    return {
+      valid: false,
+      error: "Invalid webhook payload structure: missing or malformed cf_order_id.",
+      statusCode: 400,
+    };
+  }
+
+  if (expectedCfOrderId !== undefined) {
+    const cleanExpected = typeof expectedCfOrderId === "string" ? expectedCfOrderId.trim() : "";
+    if (!cleanExpected || extractedId !== cleanExpected) {
+      return {
+        valid: false,
+        error: "Gateway order ID mismatch for this transaction.",
+        statusCode: 400,
+      };
+    }
+  }
+
+  return {
+    valid: true,
+    cfOrderId: extractedId,
+  };
 }

@@ -42,6 +42,8 @@ import {
   adminUpdateCategory,
   adminDeleteCategory,
   AdminCategory,
+  initiateCashfreeCheckoutSession,
+  pollCashfreePaymentStatus,
 } from './lib/supabase';
 import { AddressMapPicker } from './components/AddressMapPicker';
 import type { ReverseGeocodeResult } from './lib/geocoding';
@@ -62,6 +64,22 @@ type TrackedOrderDetails = GuestOrderDetails & {
   payment_method?: string;
   payment_status?: string;
 };
+
+// Global typing for Cashfree Web SDK v3
+declare global {
+  interface Window {
+    Cashfree?: (config: { mode: 'sandbox' | 'production' }) => {
+      checkout: (options: {
+        paymentSessionId: string;
+        redirectTarget?: '_modal' | '_self' | '_top';
+      }) => Promise<{
+        error?: { message: string; code?: string };
+        redirect?: boolean;
+        paymentDetails?: any;
+      }>;
+    };
+  }
+}
 
 function Icon({ name, className = '' }: { name: string; className?: string }) {
   const paths: Record<string, ReactNode> = {
@@ -622,7 +640,7 @@ const normalizePath = (raw: string) => {
 
 const mapOrderToTrackedDetails = (o: Order): TrackedOrderDetails => {
   const step = o.status;
-  const rawStatus = (o.rawStatus as OrderStatus) || (step === -1 ? 'rejected' : step === 5 ? 'delivered' : step === 4 ? 'out_for_delivery' : step === 3 ? 'ready_for_pickup' : step === 2 ? 'preparing' : step === 1 ? 'confirmed' : 'placed');
+  const rawStatus = (o.rawStatus as OrderStatus) || (step === -2 ? 'awaiting_payment' : step === -1 ? 'rejected' : step === 5 ? 'delivered' : step === 4 ? 'out_for_delivery' : step === 3 ? 'ready_for_pickup' : step === 2 ? 'preparing' : step === 1 ? 'confirmed' : 'placed');
 
   return {
     order_number: o.id,
@@ -1778,7 +1796,7 @@ export default function App() {
           if (o.id) {
             customerOrderStatusCacheRef.current.set(
               o.id,
-              (o.rawStatus as string) || (o.status === -1 ? 'rejected' : o.status === 5 ? 'delivered' : o.status === 4 ? 'out_for_delivery' : o.status === 3 ? 'ready_for_pickup' : o.status === 2 ? 'preparing' : o.status === 1 ? 'confirmed' : 'placed')
+              (o.rawStatus as string) || (o.status === -2 ? 'awaiting_payment' : o.status === -1 ? 'rejected' : o.status === 5 ? 'delivered' : o.status === 4 ? 'out_for_delivery' : o.status === 3 ? 'ready_for_pickup' : o.status === 2 ? 'preparing' : o.status === 1 ? 'confirmed' : 'placed')
             );
           }
         });
@@ -1832,11 +1850,23 @@ export default function App() {
       if (error) {
         setAdminOrdersError(error.message);
       } else {
-        // Record all existing order IDs into deduplication set so they never trigger false alerts
+        // Record all existing placed/active order IDs into deduplication set so they never trigger false alerts,
+        // while allowing awaiting_payment orders to notify when payment is confirmed and placed.
         liveOrders.forEach(o => {
-          if (o.id) knownOrderIdsRef.current.add(o.id);
+          if (o.id && o.rawStatus !== 'awaiting_payment') {
+            knownOrderIdsRef.current.add(o.id);
+          }
         });
         setAdminOrders(liveOrders);
+        setDetail(currentDetail => {
+          if (!currentDetail) return null;
+
+          const freshOrder = liveOrders.find(
+            order => order.id === currentDetail.id
+          );
+
+          return freshOrder ?? currentDetail;
+        });
       }
     } catch (err) {
       setAdminOrdersError(err instanceof Error ? err.message : 'Failed to fetch admin orders.');
@@ -2220,6 +2250,39 @@ export default function App() {
     let isMounted = true;
     const channelName = `admin-orders-live-${authUser?.id || 'staff'}`;
 
+    const triggerAdminAlertForOrder = (orderId: string | undefined, orderNumber: string, amount: number, customer: string) => {
+      // Prevent false/duplicate alerts: check if already seen
+      if (
+        (orderNumber && knownOrderIdsRef.current.has(orderNumber)) ||
+        (orderId && knownOrderIdsRef.current.has(orderId))
+      ) {
+        return;
+      }
+
+      // Mark as known immediately to avoid race conditions
+      if (orderNumber) knownOrderIdsRef.current.add(orderNumber);
+      if (orderId) knownOrderIdsRef.current.add(orderId);
+
+      // Highlight the newly received order in the admin order list
+      setHighlightedOrderId(orderNumber);
+
+      // Show immediate in-app notification / alert banner containing order number and amount
+      setNewOrderAlert({
+        id: orderId || orderNumber,
+        orderNumber,
+        amount,
+        customer,
+      });
+
+      notify(`New order #${orderNumber} received (${money(amount)})`);
+
+      // Play the selected notification sound three times in succession (0ms, ~700ms, ~1400ms)
+      triggerNewOrderChime();
+
+      // Phase 4.3: Trigger desktop browser notification
+      sendAdminDesktopNotification(orderNumber, amount);
+    };
+
     const channel = supabase
       .channel(channelName)
       .on(
@@ -2237,49 +2300,66 @@ export default function App() {
             order_number?: string;
             total_amount?: number;
             customer_name?: string;
+            status?: string;
           };
+
+          // Ignore online payment orders that are still awaiting payment
+          if (newRecord.status === 'awaiting_payment') {
+            return;
+          }
 
           const orderNumber = newRecord.order_number || newRecord.id;
           const orderId = newRecord.id;
 
           if (!orderNumber) return;
 
-          // Prevent false/duplicate alerts: check if already seen
-          if (
-            (orderNumber && knownOrderIdsRef.current.has(orderNumber)) ||
-            (orderId && knownOrderIdsRef.current.has(orderId))
-          ) {
-            return;
-          }
-
-          // Mark as known immediately to avoid race conditions
-          if (orderNumber) knownOrderIdsRef.current.add(orderNumber);
-          if (orderId) knownOrderIdsRef.current.add(orderId);
-
           const amount = Number(newRecord.total_amount) || 0;
           const customer = newRecord.customer_name || 'Customer';
 
-          // Refresh the admin order list using the existing loadAdminOrders function
+          triggerAdminAlertForOrder(orderId, orderNumber, amount, customer);
           await loadAdminOrders();
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'orders',
+        },
+        async (payload) => {
+          if (!isMounted) return;
 
-          // Highlight the newly received order in the admin order list
-          setHighlightedOrderId(orderNumber);
+          const updatedRecord = payload.new as {
+            id?: string;
+            order_number?: string;
+            total_amount?: number;
+            customer_name?: string;
+            status?: string;
+          };
 
-          // Show immediate in-app notification / alert banner containing order number and amount
-          setNewOrderAlert({
-            id: orderId || orderNumber,
-            orderNumber,
-            amount,
-            customer,
-          });
+          // Alert admin when an order is updated to 'placed' (e.g. online Cashfree order verified)
+          // Uses triggerAdminAlertForOrder which checks knownOrderIdsRef to prevent duplicates.
+          if (updatedRecord.status === 'placed') {
+            const orderNumber = updatedRecord.order_number || updatedRecord.id;
+            const orderId = updatedRecord.id;
 
-          notify(`New order #${orderNumber} received (${money(amount)})`);
+            if (!orderNumber) return;
 
-          // Play the selected notification sound three times in succession (0ms, ~700ms, ~1400ms)
-          triggerNewOrderChime();
+            // Only notify if this order has not already been alerted (e.g. was previously 'awaiting_payment')
+            if (
+              (orderNumber && knownOrderIdsRef.current.has(orderNumber)) ||
+              (orderId && knownOrderIdsRef.current.has(orderId))
+            ) {
+              return;
+            }
 
-          // Phase 4.3: Trigger desktop browser notification
-          sendAdminDesktopNotification(orderNumber, amount);
+            const amount = Number(updatedRecord.total_amount) || 0;
+            const customer = updatedRecord.customer_name || 'Customer';
+
+            triggerAdminAlertForOrder(orderId, orderNumber, amount, customer);
+            await loadAdminOrders();
+          }
         }
       )
       .subscribe((status, err) => {
@@ -2835,14 +2915,14 @@ export default function App() {
   const isCouponValid = discount && offerActive && subtotal > 0;
   const savings = isCouponValid ? Math.round(subtotal * .1) : 0;
   const total = subtotal + delivery - savings;
-  const pending = adminOrders.filter(o => o.status === 0);
+  const pending = adminOrders.filter(o => o.status === 0 && o.rawStatus !== 'awaiting_payment');
   const newCount = adminOrders.filter(o => o.createdAt > seen && !o.sample).length;
   const filteredAdminOrders = adminOrders.filter(o => {
     const q = query.trim().toLowerCase();
     const matchesQuery = !q || `${o.id} ${o.customer} ${o.phone} ${o.email || ''}`.toLowerCase().includes(q);
     const matchesStatus =
       category === 'Pending'
-        ? o.status === 0
+        ? o.status === 0 && o.rawStatus !== 'awaiting_payment'
         : category === 'In progress'
         ? o.status > 0 && o.status < 5
         : category === 'Delivered'
@@ -2926,27 +3006,9 @@ export default function App() {
       const statusLabel = status === -1 ? 'rejected' : steps[status]?.toLowerCase() || 'updated';
       notify(`Sweet! Order #${orderId} marked as ${statusLabel}.`);
 
-      // 1. Reload live admin orders to ensure complete synchronicity with Supabase
+      // Reload live admin orders to ensure complete synchronicity with Supabase
+      // (loadAdminOrders automatically synchronizes the open detail modal and its timeline)
       await loadAdminOrders();
-
-      // 2. Keep the currently open detail modal consistent
-      setDetail(old => {
-        if (!old || old.id !== orderId) return old;
-        const newTimeline = [...(old.timeline || [])];
-        if (data.status) {
-          newTimeline.push({
-            status: data.status,
-            notes: data.notes || '',
-            created_at: data.updated_at || new Date().toISOString(),
-          });
-        }
-        return {
-          ...old,
-          status,
-          rawStatus: data.status || old.rawStatus,
-          timeline: newTimeline,
-        };
-      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to complete status update.';
       notify(`Error: ${msg}`);
@@ -3053,12 +3115,13 @@ export default function App() {
             }
           }
 
+          const initialGuestStatus = orderResult.status || (paymentMethod === 'cashfree' ? 'awaiting_payment' : 'placed');
           const newGuestEntry = {
             order_number: orderResult.order_number,
             guest_access_token: orderResult.guest_access_token,
             created_at: new Date().toISOString(),
             total: orderResult.total,
-            status: orderResult.status || 'placed',
+            status: initialGuestStatus,
           };
 
           // Deduplicate by order_number and put the newest order first
@@ -3083,51 +3146,167 @@ export default function App() {
         address: deliveryAddress,
       }));
 
-      // Set confirmed order state with real database details & preserve across page refresh
-      const confirmedData = {
-        orderNumber: orderResult.order_number,
-        total: orderResult.total,
-        status: orderResult.status || 'placed',
-        customerName,
-        customerEmail,
-        deliveryAddress,
-        deliveryDate,
-        deliveryTimeSlot,
-        paymentMethod: 'Cash on delivery',
-        items: [...cart],
-        guestAccessToken: orderResult.guest_access_token,
-      };
-      setConfirmedOrder(confirmedData);
-      try {
-        sessionStorage.setItem('slnb_latest_confirmed_order_v1', JSON.stringify(confirmedData));
-      } catch {
-        // Safe fallback
+      // ==============================================================================
+      // BRANCH A: CASH ON DELIVERY
+      // ==============================================================================
+      if (paymentMethod === 'cash_on_delivery') {
+        const confirmedData = {
+          orderNumber: orderResult.order_number,
+          total: orderResult.total,
+          status: orderResult.status || 'placed',
+          customerName,
+          customerEmail,
+          deliveryAddress,
+          deliveryDate,
+          deliveryTimeSlot,
+          paymentMethod: 'Cash on delivery',
+          items: [...cart],
+          guestAccessToken: orderResult.guest_access_token,
+        };
+        setConfirmedOrder(confirmedData);
+        try {
+          sessionStorage.setItem('slnb_latest_confirmed_order_v1', JSON.stringify(confirmedData));
+        } catch {
+          // Safe fallback
+        }
+
+        if (effectiveUser) {
+          loadCustomerOrders();
+        }
+
+        // Reset idempotency key for next order attempt
+        if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+          checkoutIdempotencyKeyRef.current = crypto.randomUUID();
+        } else {
+          checkoutIdempotencyKeyRef.current = 'idemp-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+        }
+
+        // Clear cart and checkout coupons
+        setCart([]);
+        setDiscount(false);
+        setCoupon('');
+        setCheckoutError('');
+        setCheckoutStep('details');
+        setOtpDigits(['', '', '', '', '', '', '', '']);
+        setOtpError('');
+        clearCheckoutDraft();
+
+        // Navigate to order-success
+        go('/order-success');
+        notify(`Sweet! Order #${orderResult.order_number} confirmed with ${business.name}.`);
+        return;
       }
 
-      if (effectiveUser) {
-        loadCustomerOrders();
+      // ==============================================================================
+      // BRANCH B: ONLINE PAYMENT VIA CASHFREE
+      // ==============================================================================
+      if (paymentMethod === 'cashfree') {
+        // 1. Invoke Supabase Edge Function to create or retrieve Cashfree session
+        notify('Order created. Complete payment to confirm your order.');
+        const sessionRes = await initiateCashfreeCheckoutSession(
+          orderResult.order_id,
+          orderResult.guest_access_token
+        );
+
+        if (sessionRes.error || !sessionRes.data?.payment_session_id) {
+          const errText = sessionRes.error?.message || 'Unable to initialize online payment session. Please try again or choose Cash on Delivery.';
+          setCheckoutError(errText);
+          // Keep checkoutIdempotencyKeyRef unchanged so retrying with the same items reuses this order
+          return;
+        }
+
+        const paymentSessionId = sessionRes.data.payment_session_id;
+
+        // 2. Ensure Cashfree SDK is loaded
+        if (typeof window.Cashfree !== 'function') {
+          setCheckoutError('Payment gateway SDK failed to load. Please refresh the page or choose Cash on Delivery.');
+          return;
+        }
+
+        // 3. Launch Cashfree Checkout in Sandbox mode using modal overlay
+        const cashfree = window.Cashfree({ mode: 'sandbox' });
+
+        try {
+          const checkoutResponse = await cashfree.checkout({
+            paymentSessionId,
+            redirectTarget: '_modal',
+          });
+
+          // Check if checkout initialization failed
+          if (checkoutResponse.error) {
+            setCheckoutError(checkoutResponse.error.message || 'Payment initialization was rejected by gateway.');
+            return;
+          }
+        } catch (sdkErr: unknown) {
+          // User closed modal or network interrupted
+          console.warn('[Cashfree Checkout] Modal closed or interrupted:', sdkErr);
+        }
+
+        // 4. Verification Polling: Anti-Tamper Check
+        // Never mark an order paid based only on frontend SDK results.
+        // Poll the database to verify whether the webhook has captured payment.
+        notify('Verifying payment confirmation with bakery servers...');
+        const verificationStatus = await pollCashfreePaymentStatus(
+          orderResult.order_number,
+          orderResult.guest_access_token
+        );
+
+        if (verificationStatus === 'confirmed') {
+          // Payment captured and confirmed by backend webhook!
+          const confirmedData = {
+            orderNumber: orderResult.order_number,
+            total: orderResult.total,
+            status: 'placed',
+            customerName,
+            customerEmail,
+            deliveryAddress,
+            deliveryDate,
+            deliveryTimeSlot,
+            paymentMethod: 'Online payment (Cashfree)',
+            items: [...cart],
+            guestAccessToken: orderResult.guest_access_token,
+          };
+          setConfirmedOrder(confirmedData);
+          try {
+            sessionStorage.setItem('slnb_latest_confirmed_order_v1', JSON.stringify(confirmedData));
+          } catch {
+            // Safe fallback
+          }
+
+          if (effectiveUser) {
+            loadCustomerOrders();
+          }
+
+          // Reset idempotency key for future new orders
+          if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+            checkoutIdempotencyKeyRef.current = crypto.randomUUID();
+          } else {
+            checkoutIdempotencyKeyRef.current = 'idemp-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+          }
+
+          setCart([]);
+          setDiscount(false);
+          setCoupon('');
+          setCheckoutError('');
+          setCheckoutStep('details');
+          setOtpDigits(['', '', '', '', '', '', '', '']);
+          setOtpError('');
+          clearCheckoutDraft();
+
+          go('/order-success');
+          notify(`Sweet! Payment confirmed for Order #${orderResult.order_number}.`);
+        } else if (verificationStatus === 'failed') {
+          // Gateway webhook explicitly marked payment failed
+          setCheckoutError('Payment failed or was declined. Your items remain in your bag so you can retry or switch to Cash on Delivery.');
+        } else {
+          // Status is still 'awaiting_verification' (e.g., delayed webhook)
+          // Do NOT treat as failed! Inform customer that their order is awaiting confirmation
+          setCheckoutError(
+            `Payment processing: We are awaiting confirmation from your bank for Order #${orderResult.order_number}. Your order has been saved. If money was deducted, your order will confirm automatically.`
+          );
+          notify(`Order #${orderResult.order_number} saved. Check order tracking for live updates.`);
+        }
       }
-
-      // Reset idempotency key for next order attempt
-      if (typeof crypto !== 'undefined' && crypto.randomUUID) {
-        checkoutIdempotencyKeyRef.current = crypto.randomUUID();
-      } else {
-        checkoutIdempotencyKeyRef.current = 'idemp-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
-      }
-
-      // Clear cart and checkout coupons
-      setCart([]);
-      setDiscount(false);
-      setCoupon('');
-      setCheckoutError('');
-      setCheckoutStep('details');
-      setOtpDigits(['', '', '', '', '', '', '', '']);
-      setOtpError('');
-      clearCheckoutDraft();
-
-      // Navigate to order-success
-      go('/order-success');
-      notify(`Sweet! Order #${orderResult.order_number} confirmed with ${business.name}.`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to complete your order. Please check your connection and retry.';
       setCheckoutError(msg);
@@ -3232,9 +3411,20 @@ export default function App() {
       setCheckoutDraft(userDraft);
 
       // 9. Show brief success message
-      notify('Email verified successfully! Placing your order...');
+      const selectedPayment: PaymentMethod =
+        (userDraft.paymentMethod || '').toLowerCase().includes('cashfree') ||
+        (userDraft.paymentMethod || '').toLowerCase().includes('online')
+          ? 'cashfree'
+          : 'cash_on_delivery';
+
+      notify(
+        selectedPayment === 'cashfree'
+          ? 'Email verified! Initializing payment...'
+          : 'Email verified! Placing your order...'
+      );
 
       // 10. Automatically continue checkout: call executeOrderSubmission
+
       await executeOrderSubmission({
         customerName: userDraft.name,
         customerEmail: userDraft.email,
@@ -3242,7 +3432,7 @@ export default function App() {
         deliveryAddress: userDraft.address,
         deliveryDate: userDraft.date,
         deliveryTimeSlot: userDraft.timeSlot,
-        paymentMethod: 'cash_on_delivery',
+        paymentMethod: selectedPayment,
         specialInstructions: userDraft.instructions || undefined,
         authenticatedUser: verifiedUser,
       });
@@ -3331,10 +3521,12 @@ export default function App() {
 
     // 4. Payment method mapping
     let paymentMethod: PaymentMethod = 'cash_on_delivery';
-    if (paymentSelection.toLowerCase().includes('cash')) {
+    if (paymentSelection.toLowerCase().includes('cashfree') || paymentSelection.toLowerCase().includes('online')) {
+      paymentMethod = 'cashfree';
+    } else if (paymentSelection.toLowerCase().includes('cash')) {
       paymentMethod = 'cash_on_delivery';
     } else {
-      setCheckoutError('Online and simulated payment methods are currently disabled in production. Please select Cash on Delivery to complete your order.');
+      setCheckoutError('Please select either Cash on Delivery or Online Payment (Cashfree) to proceed.');
       return;
     }
 
@@ -3806,10 +3998,25 @@ export default function App() {
                   </p>
                   <p className="mt-1 text-xs sm:text-sm text-[#786658]">
                     {new Date(o.createdAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })} · {o.items.reduce((s, p) => s + p.qty, 0)} items · {money(o.total)}
+                    {(admin || o.rawStatus === 'awaiting_payment' || o.status === -2) && (o.rawStatus === 'awaiting_payment' || o.status === -2) && (
+                      <span className="ml-2 font-medium text-amber-800">· Payment Pending</span>
+                    )}
                   </p>
                 </div>
-                <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${o.status === 5 ? 'bg-green-50 text-green-800' : o.status === -1 ? 'bg-red-50 text-red-800 border border-red-200' : 'bg-[#f9e9db] text-[#81552d]'}`}>
-                  {o.status === -1 ? 'Rejected' : steps[o.status]}
+                <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${
+                  o.rawStatus === 'awaiting_payment' || o.status === -2
+                    ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                    : o.status === 5
+                    ? 'bg-green-50 text-green-800'
+                    : o.status === -1
+                    ? 'bg-red-50 text-red-800 border border-red-200'
+                    : 'bg-[#f9e9db] text-[#81552d]'
+                }`}>
+                  {o.rawStatus === 'awaiting_payment' || o.status === -2
+                    ? 'Awaiting Payment'
+                    : o.status === -1
+                    ? 'Rejected'
+                    : steps[o.status]}
                 </span>
               </div>
               <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#eee6dd] pt-3">
@@ -3829,7 +4036,7 @@ export default function App() {
                   {admin ? 'Manage order' : 'Track Order'} →
                 </button>
               </div>
-              {admin && o.status === 0 && (
+              {admin && o.status === 0 && o.rawStatus !== 'awaiting_payment' && (
                 <div className="mt-3 flex flex-wrap gap-2">
                   <button
                     disabled={updatingOrderId === o.id}
@@ -4337,7 +4544,7 @@ export default function App() {
       </div>
     ) : null}
   </div>
-)}<Field label={signedIn && customerAddresses.length > 0 && selectedCheckoutAddressId && selectedCheckoutAddressId !== 'manual' ? "Delivery address details (from selected address)" : "Delivery address, including postcode"}><textarea required minLength={12} name="address" value={checkoutDraft.address} onChange={e => { const addr = e.target.value; const match = addr.match(/\b([1-9][0-9]{5})\b/); updateCheckoutDraft({ address: addr, pinCode: match ? match[1] : checkoutDraft.pinCode }); }} className={field} rows={3} autoComplete="street-address" placeholder="House/Flat, Street, Area, City, PIN Code (e.g. 505528)" disabled={isPlacingOrder || isSendingOtp} /></Field><div className="grid gap-3 sm:gap-4 md:grid-cols-2"><Field label="Delivery date"><input required type="date" name="date" min={new Date().toLocaleDateString('en-CA')} value={checkoutDraft.date || cart.find(p => p.date)?.date || ''} onChange={e => updateCheckoutDraft({ date: e.target.value })} className={field} disabled={isPlacingOrder || isSendingOtp} /></Field><Field label="Preferred delivery time"><select name="time" value={checkoutDraft.timeSlot || (business.deliveryTimeSlots && business.deliveryTimeSlots.length > 0 ? business.deliveryTimeSlots[0] : '10 AM – 1 PM')} onChange={e => updateCheckoutDraft({ timeSlot: e.target.value })} className={field} disabled={isPlacingOrder || isSendingOtp}>{(business.deliveryTimeSlots && business.deliveryTimeSlots.length > 0 ? business.deliveryTimeSlots : ['10 AM – 1 PM', '1 PM – 4 PM', '4 PM – 7 PM', '7 PM – 10 PM']).map(s => <option key={s} value={s}>{s}</option>)}</select></Field></div><Field label="Special instructions (optional)"><textarea name="instructions" value={checkoutDraft.instructions} onChange={e => updateCheckoutDraft({ instructions: e.target.value })} className={field} rows={2} placeholder="Anything we should know?" disabled={isPlacingOrder || isSendingOtp} /></Field><fieldset className="space-y-2.5 sm:space-y-3"><legend className="mb-2 sm:mb-3 font-serif text-xl sm:text-2xl">Payment method</legend>{['Cash on delivery', 'UPI — simulated payment', 'Card — simulated payment'].map((m, i) => <label key={m} className={`flex min-h-11 items-center gap-3 rounded-md border border-[#e7ddd2] px-3 sm:px-4 text-xs sm:text-sm ${i !== 0 ? 'opacity-60 bg-stone-50 cursor-not-allowed' : ''}`}><input type="radio" name="payment" value={m} checked={(checkoutDraft.paymentMethod || 'Cash on delivery') === m} onChange={() => updateCheckoutDraft({ paymentMethod: m })} disabled={i !== 0 || isPlacingOrder || isSendingOtp} className="accent-[#734738]" /><span>{m}</span>{i !== 0 && <span className="ml-auto text-[10px] text-[#79695c] font-medium bg-[#f2e7db] px-2 py-0.5 rounded">Disabled in prod</span>}</label>)}</fieldset><p className="text-xs leading-5 text-[#79695c]">Real order placed securely with Sri Laxmi Narasimha Bakery. Pay via Cash on Delivery when your fresh bakes arrive.</p></form>}</div><aside className="rounded-xl border border-[#e7ddd2] bg-[#faf6ef] p-4 sm:p-6"><h2 className="mb-4 sm:mb-5 font-serif text-xl sm:text-2xl">Your sweet summary</h2>{path === '/checkout' && cart.map(p => <p key={p.key} className="mb-2.5 sm:mb-3 flex justify-between gap-3 text-xs sm:text-sm"><span>{p.qty} × {p.name} <span className="text-[11px] sm:text-xs text-[#76685d]">({p.weight})</span></span><span className="shrink-0 font-medium">{money(p.qty * p.unitPrice)}</span></p>)}<div className="space-y-3 sm:space-y-4 border-b border-[#e5d9cd] pb-4 sm:pb-5 text-xs sm:text-sm"><p className="flex justify-between"><span>Subtotal</span><span>{money(subtotal)}</span></p><p className="flex justify-between"><span>Delivery</span><span>{delivery ? money(delivery) : 'On us'}</span></p>{discount && isCouponValid && <div className="flex items-center justify-between text-green-800"><span>SWEET10 · 10% off</span><div className="flex items-center gap-2"><span>−{money(savings)}</span><button type="button" onClick={() => { setDiscount(false); notify('Coupon removed'); }} className="text-xs text-red-700 underline hover:text-red-900" aria-label="Remove coupon">Remove</button></div></div>}{discount && !offerActive && <p className="text-xs text-amber-800 bg-amber-50 rounded p-2 border border-amber-200">The SWEET10 promotion is currently paused by the bakery.</p>}</div><form className="my-4 sm:my-5 flex flex-wrap xs:flex-nowrap gap-2" onSubmit={e => { e.preventDefault(); if (!subtotal) { notify('Add items to your bag before applying a coupon.'); return; } if (coupon.trim().toUpperCase() === 'SWEET10') { if (!offerActive) { notify('SWEET10 is currently paused and cannot be applied.'); setDiscount(false); return; } setDiscount(true); notify('A sweet 10% off applied!'); } else { setDiscount(false); notify('That coupon is not available. Try SWEET10.'); } }}><input className={`${field} flex-1 min-w-[120px]`} value={coupon} onChange={e => setCoupon(e.target.value)} aria-label="Coupon code" placeholder="Coupon code..." disabled={isPlacingOrder || isSendingOtp} /><button className="min-h-11 px-3 text-xs sm:text-sm font-semibold shrink-0 bg-[#e6dacb] rounded-md hover:bg-[#d8c8b6]" disabled={isPlacingOrder || isSendingOtp}>Apply</button>{(discount || coupon) && <button type="button" onClick={() => { setDiscount(false); setCoupon(''); notify('Coupon cleared'); }} className="min-h-11 px-2 text-xs text-[#79695c] hover:underline shrink-0" disabled={isPlacingOrder || isSendingOtp}>Clear</button>}</form><p className="mb-5 sm:mb-6 flex justify-between text-base sm:text-lg font-semibold"><span>Total</span><span>{money(total)}</span></p>{path === '/cart' ? <button disabled={!cart.length || hasUnavailableItems} className={`${button} w-full min-h-12 justify-center text-sm sm:text-base disabled:opacity-50 disabled:cursor-not-allowed`} onClick={() => go('/checkout')}>{hasUnavailableItems ? 'Remove sold out items to checkout' : <>Proceed to checkout <Icon name="arrow" /></>}</button> : checkoutStep === 'otp' ? <button type="button" onClick={handleVerifyOtpAndContinue} disabled={otpDigits.join('').length < 8 || isVerifyingOtp || isSendingOtp} className={`${button} w-full min-h-12 justify-center text-sm sm:text-base disabled:opacity-50 disabled:cursor-not-allowed`}>{isVerifyingOtp ? <span className="flex items-center gap-2"><span className="inline-block animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />Verifying code...</span> : 'Verify & Continue'}</button> : <button form="checkout" disabled={!cart.length || hasUnavailableItems || isPlacingOrder || isSendingOtp || (signedIn && addressesLoading)} className={`${button} w-full min-h-12 justify-center text-sm sm:text-base disabled:opacity-50 disabled:cursor-not-allowed`}>{isPlacingOrder ? 'Placing your order with bakery...' : isSendingOtp ? 'Sending verification code...' : (signedIn && addressesLoading) ? 'Loading saved addresses...' : hasUnavailableItems ? 'Cannot order sold out items' : `Place order · ${money(total)}`}</button>}<p className="mt-3 sm:mt-4 text-center text-[11px] sm:text-xs text-[#79695c]">Made fresh. Packed with care. Always.</p></aside></div></main>}
+)}<Field label={signedIn && customerAddresses.length > 0 && selectedCheckoutAddressId && selectedCheckoutAddressId !== 'manual' ? "Delivery address details (from selected address)" : "Delivery address, including postcode"}><textarea required minLength={12} name="address" value={checkoutDraft.address} onChange={e => { const addr = e.target.value; const match = addr.match(/\b([1-9][0-9]{5})\b/); updateCheckoutDraft({ address: addr, pinCode: match ? match[1] : checkoutDraft.pinCode }); }} className={field} rows={3} autoComplete="street-address" placeholder="House/Flat, Street, Area, City, PIN Code (e.g. 505528)" disabled={isPlacingOrder || isSendingOtp} /></Field><div className="grid gap-3 sm:gap-4 md:grid-cols-2"><Field label="Delivery date"><input required type="date" name="date" min={new Date().toLocaleDateString('en-CA')} value={checkoutDraft.date || cart.find(p => p.date)?.date || ''} onChange={e => updateCheckoutDraft({ date: e.target.value })} className={field} disabled={isPlacingOrder || isSendingOtp} /></Field><Field label="Preferred delivery time"><select name="time" value={checkoutDraft.timeSlot || (business.deliveryTimeSlots && business.deliveryTimeSlots.length > 0 ? business.deliveryTimeSlots[0] : '10 AM – 1 PM')} onChange={e => updateCheckoutDraft({ timeSlot: e.target.value })} className={field} disabled={isPlacingOrder || isSendingOtp}>{(business.deliveryTimeSlots && business.deliveryTimeSlots.length > 0 ? business.deliveryTimeSlots : ['10 AM – 1 PM', '1 PM – 4 PM', '4 PM – 7 PM', '7 PM – 10 PM']).map(s => <option key={s} value={s}>{s}</option>)}</select></Field></div><Field label="Special instructions (optional)"><textarea name="instructions" value={checkoutDraft.instructions} onChange={e => updateCheckoutDraft({ instructions: e.target.value })} className={field} rows={2} placeholder="Anything we should know?" disabled={isPlacingOrder || isSendingOtp} /></Field><fieldset className="space-y-2.5 sm:space-y-3"><legend className="mb-2 sm:mb-3 font-serif text-xl sm:text-2xl">Payment method</legend>{['Cash on delivery', 'Online payment (UPI, Cards, NetBanking via Cashfree)'].map((m) => <label key={m} className="flex min-h-11 items-center gap-3 rounded-md border border-[#e7ddd2] px-3 sm:px-4 text-xs sm:text-sm cursor-pointer hover:bg-[#fbf7f2]"><input type="radio" name="payment" value={m} checked={(checkoutDraft.paymentMethod || 'Cash on delivery') === m} onChange={() => updateCheckoutDraft({ paymentMethod: m })} disabled={isPlacingOrder || isSendingOtp} className="accent-[#734738]" /><span>{m}</span>{m.includes('Cashfree') && <span className="ml-auto text-[10px] text-[#734738] font-medium bg-[#f2e7db] px-2 py-0.5 rounded">Secure Checkout</span>}</label>)}</fieldset><p className="text-xs leading-5 text-[#79695c]">Real order placed securely with Sri Laxmi Narasimha Bakery. Pay via Cash on Delivery when your treats arrive, or complete payment online instantly via Cashfree.</p></form>}</div><aside className="rounded-xl border border-[#e7ddd2] bg-[#faf6ef] p-4 sm:p-6"><h2 className="mb-4 sm:mb-5 font-serif text-xl sm:text-2xl">Your sweet summary</h2>{path === '/checkout' && cart.map(p => <p key={p.key} className="mb-2.5 sm:mb-3 flex justify-between gap-3 text-xs sm:text-sm"><span>{p.qty} × {p.name} <span className="text-[11px] sm:text-xs text-[#76685d]">({p.weight})</span></span><span className="shrink-0 font-medium">{money(p.qty * p.unitPrice)}</span></p>)}<div className="space-y-3 sm:space-y-4 border-b border-[#e5d9cd] pb-4 sm:pb-5 text-xs sm:text-sm"><p className="flex justify-between"><span>Subtotal</span><span>{money(subtotal)}</span></p><p className="flex justify-between"><span>Delivery</span><span>{delivery ? money(delivery) : 'On us'}</span></p>{discount && isCouponValid && <div className="flex items-center justify-between text-green-800"><span>SWEET10 · 10% off</span><div className="flex items-center gap-2"><span>−{money(savings)}</span><button type="button" onClick={() => { setDiscount(false); notify('Coupon removed'); }} className="text-xs text-red-700 underline hover:text-red-900" aria-label="Remove coupon">Remove</button></div></div>}{discount && !offerActive && <p className="text-xs text-amber-800 bg-amber-50 rounded p-2 border border-amber-200">The SWEET10 promotion is currently paused by the bakery.</p>}</div><form className="my-4 sm:my-5 flex flex-wrap xs:flex-nowrap gap-2" onSubmit={e => { e.preventDefault(); if (!subtotal) { notify('Add items to your bag before applying a coupon.'); return; } if (coupon.trim().toUpperCase() === 'SWEET10') { if (!offerActive) { notify('SWEET10 is currently paused and cannot be applied.'); setDiscount(false); return; } setDiscount(true); notify('A sweet 10% off applied!'); } else { setDiscount(false); notify('That coupon is not available. Try SWEET10.'); } }}><input className={`${field} flex-1 min-w-[120px]`} value={coupon} onChange={e => setCoupon(e.target.value)} aria-label="Coupon code" placeholder="Coupon code..." disabled={isPlacingOrder || isSendingOtp} /><button className="min-h-11 px-3 text-xs sm:text-sm font-semibold shrink-0 bg-[#e6dacb] rounded-md hover:bg-[#d8c8b6]" disabled={isPlacingOrder || isSendingOtp}>Apply</button>{(discount || coupon) && <button type="button" onClick={() => { setDiscount(false); setCoupon(''); notify('Coupon cleared'); }} className="min-h-11 px-2 text-xs text-[#79695c] hover:underline shrink-0" disabled={isPlacingOrder || isSendingOtp}>Clear</button>}</form><p className="mb-5 sm:mb-6 flex justify-between text-base sm:text-lg font-semibold"><span>Total</span><span>{money(total)}</span></p>{path === '/cart' ? <button disabled={!cart.length || hasUnavailableItems} className={`${button} w-full min-h-12 justify-center text-sm sm:text-base disabled:opacity-50 disabled:cursor-not-allowed`} onClick={() => go('/checkout')}>{hasUnavailableItems ? 'Remove sold out items to checkout' : <>Proceed to checkout <Icon name="arrow" /></>}</button> : checkoutStep === 'otp' ? <button type="button" onClick={handleVerifyOtpAndContinue} disabled={otpDigits.join('').length < 8 || isVerifyingOtp || isSendingOtp} className={`${button} w-full min-h-12 justify-center text-sm sm:text-base disabled:opacity-50 disabled:cursor-not-allowed`}>{isVerifyingOtp ? <span className="flex items-center gap-2"><span className="inline-block animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />Verifying code...</span> : 'Verify & Continue'}</button> : <button form="checkout" disabled={!cart.length || hasUnavailableItems || isPlacingOrder || isSendingOtp || (signedIn && addressesLoading)} className={`${button} w-full min-h-12 justify-center text-sm sm:text-base disabled:opacity-50 disabled:cursor-not-allowed`}>{isPlacingOrder ? 'Placing your order with bakery...' : isSendingOtp ? 'Sending verification code...' : (signedIn && addressesLoading) ? 'Loading saved addresses...' : hasUnavailableItems ? 'Cannot order sold out items' : `Place order · ${money(total)}`}</button>}<p className="mt-3 sm:mt-4 text-center text-[11px] sm:text-xs text-[#79695c]">Made fresh. Packed with care. Always.</p></aside></div></main>}
 
     {path === '/order-success' && (
       <main className="mx-auto max-w-[800px] px-3 sm:px-6 py-8 sm:py-14">
@@ -5997,8 +6204,17 @@ export default function App() {
                   <div className="space-y-3">
                     {customerOrders.map(o => {
                       const isCurrentlyTracking = guestOrderResult?.order_number === o.id;
-                      const statusLabel = o.status === 5 ? 'Delivered' : o.status === -1 ? 'Cancelled' : steps[o.status] || 'Order Placed';
-                      const statusBadgeClass = o.status === 5
+                      const isAwaitingPayment = o.rawStatus === 'awaiting_payment' || o.status === -2;
+                      const statusLabel = isAwaitingPayment
+                        ? 'Awaiting Payment'
+                        : o.status === 5
+                        ? 'Delivered'
+                        : o.status === -1
+                        ? 'Cancelled'
+                        : steps[o.status] || 'Order Placed';
+                      const statusBadgeClass = isAwaitingPayment
+                        ? 'bg-amber-100 text-amber-900 border-amber-300'
+                        : o.status === 5
                         ? 'bg-green-50 text-green-800 border-green-200'
                         : o.status === -1
                         ? 'bg-red-50 text-red-800 border-red-200'
@@ -6092,7 +6308,10 @@ export default function App() {
                     const isThisLoading = guestTrackLoading && guestTrackNumber === so.order_number;
 
                     const statusStep = so.status ? mapOrderStatusToStep(so.status) : -1;
-                    const statusLabel = so.status === 'delivered'
+                    const isAwaitingPayment = so.status === 'awaiting_payment' || statusStep === -2;
+                    const statusLabel = isAwaitingPayment
+                      ? 'Awaiting Payment'
+                      : so.status === 'delivered'
                       ? 'Delivered'
                       : so.status === 'cancelled' || so.status === 'rejected'
                       ? 'Cancelled'
@@ -6100,7 +6319,9 @@ export default function App() {
                       ? (steps[statusStep] || so.status.replace(/_/g, ' '))
                       : (savedGuestOrdersLoading ? 'Checking...' : 'Order Placed');
 
-                    const statusBadgeClass = so.status === 'delivered'
+                    const statusBadgeClass = isAwaitingPayment
+                      ? 'bg-amber-100 text-amber-900 border-amber-300'
+                      : so.status === 'delivered'
                       ? 'bg-green-50 text-green-800 border-green-200'
                       : so.status === 'cancelled' || so.status === 'rejected'
                       ? 'bg-red-50 text-red-800 border-red-200'
@@ -6307,13 +6528,17 @@ export default function App() {
                       );
                     })()}
                     <span className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                      guestOrderResult.status === 'delivered'
+                      guestOrderResult.status === 'awaiting_payment'
+                        ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                        : guestOrderResult.status === 'delivered'
                         ? 'bg-green-50 text-green-800 border border-green-200'
                         : guestOrderResult.status === 'cancelled' || guestOrderResult.status === 'rejected'
                         ? 'bg-red-50 text-red-800 border border-red-200'
                         : 'bg-[#f9e9db] text-[#81552d] border border-[#f0d4bd]'
                     }`}>
-                      {guestOrderResult.status === 'delivered'
+                      {guestOrderResult.status === 'awaiting_payment'
+                        ? 'Awaiting Payment'
+                        : guestOrderResult.status === 'delivered'
                         ? 'Delivered'
                         : guestOrderResult.status === 'cancelled' || guestOrderResult.status === 'rejected'
                         ? 'Cancelled'
@@ -6323,7 +6548,17 @@ export default function App() {
                 </div>
 
                 <div className="my-6">
-                  {guestOrderResult.status === 'cancelled' || guestOrderResult.status === 'rejected' ? (
+                  {guestOrderResult.status === 'awaiting_payment' ? (
+                    <div className="rounded-lg bg-amber-50 p-4 text-xs sm:text-sm text-amber-900 leading-relaxed border border-amber-200">
+                      <div className="flex items-center gap-2 font-semibold mb-1 text-amber-950">
+                        <Icon name="refresh" className="!h-4 !w-4 text-amber-700 animate-spin" />
+                        <span>Awaiting online payment confirmation</span>
+                      </div>
+                      <p>
+                        Your order will be placed once payment is confirmed. If you already completed payment, please wait a moment or click <strong>Refresh status</strong> above.
+                      </p>
+                    </div>
+                  ) : guestOrderResult.status === 'cancelled' || guestOrderResult.status === 'rejected' ? (
                     <div className="rounded-lg bg-red-50 p-3.5 text-xs text-red-800 leading-relaxed border border-red-200">
                       This order was marked as <strong>{guestOrderResult.status}</strong>. If you need any assistance, please reach out to our bakery team at {business.phone}.
                     </div>
@@ -6331,7 +6566,7 @@ export default function App() {
                     <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-center">
                       {steps.map((s, i) => {
                         const currentStep = mapOrderStatusToStep(guestOrderResult.status);
-                        const isCompleted = currentStep >= i;
+                        const isCompleted = currentStep >= 0 && currentStep >= i;
                         return (
                           <div key={s} className="min-w-0">
                             <div className={`mx-auto mb-1.5 flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full border ${
@@ -6839,7 +7074,7 @@ export default function App() {
         </form>
       </Modal>
     )}
-    {detail && <Modal title={`Order #${detail.id}`} close={() => setDetail(null)}><p className="mb-4 sm:mb-6 text-xs sm:text-sm text-[#79695c]">Placed {new Date(detail.createdAt).toLocaleString()} · {detail.payment}{detail.paymentStatus ? ` · Payment: ${detail.paymentStatus.toUpperCase()}` : ''}</p><div className="mb-6 sm:mb-7 grid grid-cols-3 sm:grid-cols-6 gap-2 sm:gap-3">{steps.map((s, i) => <div key={s} className="text-center"><div className={`mx-auto mb-1.5 sm:mb-2 flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full border ${detail.status >= i ? 'border-[#8b634b] bg-[#8b634b] text-white' : 'border-[#d7cbbb] text-[#79695c]'}`}>{detail.status >= i ? <Icon name="check" className="!h-3.5 !w-3.5 sm:!h-4 sm:!w-4" /> : <span className="text-[10px] sm:text-xs">{i + 1}</span>}</div><p className="px-0.5 text-[10px] sm:text-xs truncate">{s}</p></div>)}</div>{detail.status === -1 && <p className="mb-4 sm:mb-5 rounded bg-red-50 p-3 text-xs sm:text-sm text-red-800">This order was rejected or cancelled. Please contact the bakery for help.</p>}<div className="space-y-2.5 sm:space-y-3">{detail.items.map(p => <div key={p.key} className="flex flex-col xs:flex-row items-start xs:items-center gap-2.5 sm:gap-4 rounded-lg bg-[#f7f1e8] p-2.5 sm:p-3"><Photo src={p.image} alt={p.name} className="h-14 w-14 sm:h-16 sm:w-16 rounded object-cover shrink-0" /><div className="flex-1 min-w-0"><p className="text-xs sm:text-sm font-medium truncate">{p.qty} × {p.name}</p><p className="mt-0.5 text-[11px] sm:text-xs text-[#79695c]">{p.weight} · {p.egg}{p.message && ` · “${p.message}”`}</p></div><span className="text-xs sm:text-sm font-semibold shrink-0">{money(p.unitPrice * p.qty)}</span></div>)}</div><div className="my-4 sm:my-5 grid gap-3 sm:gap-4 rounded-lg border border-[#e7ddd2] p-3 sm:p-4 text-xs sm:text-sm md:grid-cols-2"><div><p className="mb-1.5 sm:mb-2 font-semibold">Delivering a little happiness to</p><p className="leading-relaxed text-[#79695c]">{detail.customer}<br />{detail.phone}<br />{detail.address}</p></div><div><p className="mb-1.5 sm:mb-2 font-semibold">The perfect moment</p><p className="leading-relaxed text-[#79695c]">{detail.date}<br />{detail.time}<br />{detail.instructions || 'No special instructions'}</p></div></div>{detail.timeline && detail.timeline.length > 0 && <div className="my-4 rounded-lg border border-[#eee5dc] bg-[#faf6ef] p-3 sm:p-4 text-xs sm:text-sm"><p className="mb-2 font-semibold text-[#432e26]">Status Timeline</p><div className="space-y-2">{detail.timeline.map((entry, idx) => <div key={idx} className="flex items-start gap-2 text-xs text-[#79695c]"><span className="h-2 w-2 rounded-full bg-[#8b634b] mt-1 shrink-0" /><div className="flex-1"><span className="font-medium text-[#432e26] capitalize">{entry.status.replace(/_/g, ' ')}</span>{entry.notes && <span className="ml-1 text-[#79695c]">· {entry.notes}</span>}<span className="block text-[11px] text-[#9b897b]">{new Date(entry.created_at).toLocaleString()}</span></div></div>)}</div></div>}<div className="mb-4 sm:mb-5 border-t border-[#eee5dc] pt-3 text-xs sm:text-sm space-y-1">{detail.subtotal !== undefined && <div className="flex justify-between text-[#79695c]"><span>Subtotal</span><span>{money(detail.subtotal)}</span></div>}{detail.deliveryFee !== undefined && <div className="flex justify-between text-[#79695c]"><span>Delivery fee</span><span>{detail.deliveryFee === 0 ? 'FREE' : money(detail.deliveryFee)}</span></div>}{detail.discount ? <div className="flex justify-between text-[#8b5943]"><span>Discount</span><span>-{money(detail.discount)}</span></div> : null}<div className="flex justify-between text-base sm:text-lg font-semibold pt-1 border-t border-[#eee5dc]"><span>Total paid / payable</span><span>{money(detail.total)}</span></div></div>{isAdmin ? <div className="flex flex-col xs:flex-row flex-wrap gap-2 sm:gap-3">{detail.status >= 0 && detail.status < 5 && <button disabled={updatingOrderId === detail.id} className={`${button} justify-center w-full xs:w-auto flex-1 disabled:opacity-50 disabled:cursor-not-allowed`} onClick={() => updateStatus(detail.id, detail.status + 1)}>{updatingOrderId === detail.id ? 'Updating status...' : ['Accept order', 'Mark preparing', 'Mark ready for pickup', 'Mark out for delivery', 'Mark delivered'][detail.status]}</button>}{detail.status === 0 && <button disabled={updatingOrderId === detail.id} className="min-h-11 rounded-md border border-red-200 px-5 text-xs sm:text-sm text-red-800 hover:bg-red-50 justify-center w-full xs:w-auto disabled:opacity-50 disabled:cursor-not-allowed" onClick={() => updateStatus(detail.id, -1)}>Reject order</button>}</div> : <button className={`${button} justify-center w-full`} onClick={() => { setCart(old => [...old, ...detail.items.map((p, i) => ({ ...p, key: `${Date.now()}-${i}`, date: '' }))]); setDetail(null); go('/cart'); notify('Your favourite treats are back in your bag.'); }}>Reorder these treats</button>}</Modal>}
+    {detail && <Modal title={`Order #${detail.id}`} close={() => setDetail(null)}><p className="mb-4 sm:mb-6 text-xs sm:text-sm text-[#79695c]">{detail.rawStatus === 'awaiting_payment' ? 'Awaiting Payment' : `Placed ${new Date(detail.createdAt).toLocaleString()}`} · {detail.payment}{detail.paymentStatus ? ` · ${detail.rawStatus === 'awaiting_payment' ? 'Payment Pending' : `Payment: ${detail.paymentStatus.toUpperCase()}`}` : ''}</p><div className="mb-6 sm:mb-7 grid grid-cols-3 sm:grid-cols-6 gap-2 sm:gap-3">{steps.map((s, i) => { const isStepCompleted = detail.rawStatus === 'awaiting_payment' ? false : detail.status >= i; return <div key={s} className="text-center"><div className={`mx-auto mb-1.5 sm:mb-2 flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full border ${isStepCompleted ? 'border-[#8b634b] bg-[#8b634b] text-white' : 'border-[#d7cbbb] text-[#79695c]'}`}>{isStepCompleted ? <Icon name="check" className="!h-3.5 !w-3.5 sm:!h-4 sm:!w-4" /> : <span className="text-[10px] sm:text-xs">{i + 1}</span>}</div><p className="px-0.5 text-[10px] sm:text-xs truncate">{s}</p></div>; })}</div>{detail.status === -1 && <p className="mb-4 sm:mb-5 rounded bg-red-50 p-3 text-xs sm:text-sm text-red-800">This order was rejected or cancelled. Please contact the bakery for help.</p>}<div className="space-y-2.5 sm:space-y-3">{detail.items.map(p => <div key={p.key} className="flex flex-col xs:flex-row items-start xs:items-center gap-2.5 sm:gap-4 rounded-lg bg-[#f7f1e8] p-2.5 sm:p-3"><Photo src={p.image} alt={p.name} className="h-14 w-14 sm:h-16 sm:w-16 rounded object-cover shrink-0" /><div className="flex-1 min-w-0"><p className="text-xs sm:text-sm font-medium truncate">{p.qty} × {p.name}</p><p className="mt-0.5 text-[11px] sm:text-xs text-[#79695c]">{p.weight} · {p.egg}{p.message && ` · “${p.message}”`}</p></div><span className="text-xs sm:text-sm font-semibold shrink-0">{money(p.unitPrice * p.qty)}</span></div>)}</div><div className="my-4 sm:my-5 grid gap-3 sm:gap-4 rounded-lg border border-[#e7ddd2] p-3 sm:p-4 text-xs sm:text-sm md:grid-cols-2"><div><p className="mb-1.5 sm:mb-2 font-semibold">Delivering a little happiness to</p><p className="leading-relaxed text-[#79695c]">{detail.customer}<br />{detail.phone}<br />{detail.address}</p></div><div><p className="mb-1.5 sm:mb-2 font-semibold">The perfect moment</p><p className="leading-relaxed text-[#79695c]">{detail.date}<br />{detail.time}<br />{detail.instructions || 'No special instructions'}</p></div></div>{detail.timeline && detail.timeline.length > 0 && <div className="my-4 rounded-lg border border-[#eee5dc] bg-[#faf6ef] p-3 sm:p-4 text-xs sm:text-sm"><p className="mb-2 font-semibold text-[#432e26]">Status Timeline</p><div className="space-y-2">{detail.timeline.map((entry, idx) => <div key={idx} className="flex items-start gap-2 text-xs text-[#79695c]"><span className="h-2 w-2 rounded-full bg-[#8b634b] mt-1 shrink-0" /><div className="flex-1"><span className="font-medium text-[#432e26] capitalize">{entry.status.replace(/_/g, ' ')}</span>{entry.notes && <span className="ml-1 text-[#79695c]">· {entry.notes}</span>}<span className="block text-[11px] text-[#9b897b]">{new Date(entry.created_at).toLocaleString()}</span></div></div>)}</div></div>}<div className="mb-4 sm:mb-5 border-t border-[#eee5dc] pt-3 text-xs sm:text-sm space-y-1">{detail.subtotal !== undefined && <div className="flex justify-between text-[#79695c]"><span>Subtotal</span><span>{money(detail.subtotal)}</span></div>}{detail.deliveryFee !== undefined && <div className="flex justify-between text-[#79695c]"><span>Delivery fee</span><span>{detail.deliveryFee === 0 ? 'FREE' : money(detail.deliveryFee)}</span></div>}{detail.discount ? <div className="flex justify-between text-[#8b5943]"><span>Discount</span><span>-{money(detail.discount)}</span></div> : null}<div className="flex justify-between text-base sm:text-lg font-semibold pt-1 border-t border-[#eee5dc]"><span>Total paid / payable</span><span>{money(detail.total)}</span></div></div>{isAdmin ? <div className="flex flex-col xs:flex-row flex-wrap gap-2 sm:gap-3">{detail.rawStatus !== 'awaiting_payment' && detail.status >= 0 && detail.status < 5 && <button disabled={updatingOrderId === detail.id} className={`${button} justify-center w-full xs:w-auto flex-1 disabled:opacity-50 disabled:cursor-not-allowed`} onClick={() => updateStatus(detail.id, detail.status + 1)}>{updatingOrderId === detail.id ? 'Updating status...' : ['Accept order', 'Mark preparing', 'Mark ready for pickup', 'Mark out for delivery', 'Mark delivered'][detail.status]}</button>}{detail.rawStatus !== 'awaiting_payment' && detail.status === 0 && <button disabled={updatingOrderId === detail.id} className="min-h-11 rounded-md border border-red-200 px-5 text-xs sm:text-sm text-red-800 hover:bg-red-50 justify-center w-full xs:w-auto disabled:opacity-50 disabled:cursor-not-allowed" onClick={() => updateStatus(detail.id, -1)}>Reject order</button>}</div> : <button className={`${button} justify-center w-full`} onClick={() => { setCart(old => [...old, ...detail.items.map((p, i) => ({ ...p, key: `${Date.now()}-${i}`, date: '' }))]); setDetail(null); go('/cart'); notify('Your favourite treats are back in your bag.'); }}>Reorder these treats</button>}</Modal>}
     {newOrderAlert && (
       <div
         role="alert"

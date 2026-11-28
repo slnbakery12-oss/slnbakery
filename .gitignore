@@ -21,3 +21,9 @@ logs/
 /.opencode-skills/
 supabase/.temp/
 .env.local
+.agent/
+.agents/
+.codex/
+.cursor/
+.gemini/
+.opencode/

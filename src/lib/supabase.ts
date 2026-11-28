@@ -19,6 +19,7 @@ export type OrderStatus =
 
 export type PaymentMethod =
   | 'cash_on_delivery'
+  | 'cashfree'
   | 'razorpay'
   | 'upi_simulation'
   | 'card_simulation';
@@ -369,8 +370,8 @@ export interface GuestOrderDetails {
   }>;
 }
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || '';
-const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+const supabaseUrl = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL) || '';
+const supabaseAnonKey = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_ANON_KEY) || '';
 
 export const isSupabaseConfigured =
   Boolean(supabaseUrl) &&
@@ -1923,6 +1924,7 @@ export async function createOrderSecurely(
 
 /**
  * Status mapping from database order_status_enum to numeric status used in frontend:
+ * -2: Awaiting Payment (Cashfree pending)
  * 0: Order Placed
  * 1: Confirmed
  * 2: Preparing
@@ -1933,8 +1935,9 @@ export async function createOrderSecurely(
  */
 export function mapOrderStatusToStep(status: OrderStatus | string): number {
   switch (status) {
-    case 'placed':
     case 'awaiting_payment':
+      return -2;
+    case 'placed':
       return 0;
     case 'confirmed':
       return 1;
@@ -1985,14 +1988,21 @@ export function mapDatabaseOrderToFrontend(
     unitPrice: Number(item.unit_price),
   }));
 
-  const paymentRecord = dbOrder.payments && dbOrder.payments.length > 0 ? dbOrder.payments[0] : null;
+  const rawPayments = dbOrder.payments as unknown;
+  const paymentRecord: DatabasePayment | null = Array.isArray(rawPayments)
+    ? (rawPayments.length > 0 ? (rawPayments[0] as DatabasePayment) : null)
+    : (rawPayments && typeof rawPayments === 'object' ? (rawPayments as DatabasePayment) : null);
   const paymentMethodLabel = paymentRecord
     ? (paymentRecord.method === 'cash_on_delivery'
         ? 'Cash on delivery'
+        : paymentRecord.method === 'cashfree'
+        ? 'Online payment (Cashfree)'
         : paymentRecord.method === 'razorpay'
         ? 'Online payment'
         : paymentRecord.method)
-    : 'Cash on delivery';
+    : (dbOrder.status === 'awaiting_payment'
+        ? 'Online payment (method unavailable)'
+        : 'Cash on delivery');
 
   return {
     id: dbOrder.order_number,
@@ -2254,6 +2264,106 @@ export async function updateOrderStatusByAdmin(
     const message = err instanceof Error ? err.message : 'Unexpected error during order status update.';
     return { data: null, error: new Error(message) };
   }
+}
+
+export interface InitiateCashfreeSessionResult {
+  success: boolean;
+  cf_order_id?: string;
+  payment_session_id?: string;
+  order_number?: string;
+  amount?: number;
+  currency?: string;
+  environment?: string;
+  is_reused?: boolean;
+  error?: string;
+}
+
+/**
+ * Invokes the Supabase Edge Function `create-cashfree-order` for a given order UUID.
+ * Acquires a durable reservation on the database and returns the payment session ID.
+ */
+export async function initiateCashfreeCheckoutSession(
+  orderId: string,
+  guestAccessToken?: string
+): Promise<{ data: InitiateCashfreeSessionResult | null; error: Error | null }> {
+  if (!isSupabaseConfigured) {
+    return { data: null, error: new Error('Supabase is not configured.') };
+  }
+
+  try {
+    const { data, error } = await supabase.functions.invoke('create-cashfree-order', {
+      body: {
+        order_id: orderId,
+        guest_access_token: guestAccessToken,
+      },
+    });
+
+    if (error) {
+      return { data: null, error: new Error(error.message || 'Failed to initialize Cashfree payment session.') };
+    }
+
+    if (!data) {
+      return { data: null, error: new Error('Empty response from payment gateway service.') };
+    }
+
+    if (data.error) {
+      return { data: null, error: new Error(data.error) };
+    }
+
+    return { data: data as InitiateCashfreeSessionResult, error: null };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Unexpected error initializing payment session.';
+    return { data: null, error: new Error(message) };
+  }
+}
+
+/**
+ * Polls the database order status to check whether the Cashfree webhook has verified and confirmed the payment.
+ * Returns:
+ * - 'confirmed': order status moved to placed/confirmed (payment verified by webhook)
+ * - 'awaiting_verification': still awaiting payment / pending webhook capture
+ * - 'failed': order status moved to payment_failed / rejected / cancelled
+ */
+export async function pollCashfreePaymentStatus(
+  orderNumber: string,
+  guestAccessToken?: string,
+  maxAttempts = 8,
+  intervalMs = 1500
+): Promise<'confirmed' | 'awaiting_verification' | 'failed'> {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      if (guestAccessToken) {
+        const { data } = await fetchGuestOrderByToken(orderNumber, guestAccessToken);
+        if (data) {
+          if (data.status === 'placed' || data.status === 'confirmed' || data.status === 'preparing') {
+            return 'confirmed';
+          }
+          if (data.status === 'payment_failed' || data.status === 'cancelled' || data.status === 'rejected') {
+            return 'failed';
+          }
+        }
+      } else {
+        const { orders } = await fetchCustomerOrders();
+        const match = orders.find(o => o.id === orderNumber);
+        if (match) {
+          if (match.rawStatus === 'placed' || match.rawStatus === 'confirmed' || match.rawStatus === 'preparing') {
+            return 'confirmed';
+          }
+          if (match.rawStatus === 'payment_failed' || match.rawStatus === 'cancelled' || match.rawStatus === 'rejected') {
+            return 'failed';
+          }
+        }
+      }
+    } catch {
+      // Ignore transient polling fetch errors and retry
+    }
+
+    if (attempt < maxAttempts - 1) {
+      await new Promise(resolve => setTimeout(resolve, intervalMs));
+    }
+  }
+
+  return 'awaiting_verification';
 }
 
 

@@ -221,6 +221,10 @@ serve(async (req: Request) => {
       console.error("[Database] Failed to fetch order record details.", {
         operation: "fetch_order_customer",
         category: "query_error",
+        error_message: orderFetchError?.message,
+        error_code: orderFetchError?.code,
+        error_details: orderFetchError?.details,
+        error_hint: orderFetchError?.hint,
       });
       // Release reservation so caller can retry
       await supabaseAdmin.rpc("release_cashfree_order_reservation", {
@@ -267,6 +271,9 @@ serve(async (req: Request) => {
         customer_phone: phoneValidation.phone,
       },
       order_note: `Sri Laxmi Narasimha Bakery Order ${orderNumber}`,
+      order_meta: {
+        notify_url: "https://fnozmjsqttzzoesyoiac.supabase.co/functions/v1/cashfree-webhook",
+      },
       order_tags: {
         bakery_order_id: validatedOrderId,
       },
