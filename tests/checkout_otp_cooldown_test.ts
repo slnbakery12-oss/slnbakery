@@ -148,6 +148,15 @@ class CheckoutOtpController {
     this.otpError = '';
   }
 
+  // Emulate 8-digit token validation logic from handleVerifyOtpAndContinue
+  validateOtpToken(): { valid: boolean; error?: string; token: string } {
+    const token = this.otpDigits.join('').trim();
+    if (token.length !== 8 || !/^\d{8}$/.test(token)) {
+      return { valid: false, error: 'Please enter the complete 8-digit verification code.', token };
+    }
+    return { valid: true, token };
+  }
+
   // Emulate resend OTP
   async handleResendOtp(): Promise<void> {
     if (this.otpResendSeconds > 0 || this.isSendingOtp || this.isSendingOtpRef) return;
@@ -353,6 +362,86 @@ console.log("=== Checkout OTP Cooldown & Deduplication Test Suite ===\n");
     "10. Same email + no recorded successful OTP + 429: show error",
     ctrl.checkoutStep === "details" &&
     ctrl.checkoutError.includes("Too many verification requests")
+  );
+}
+
+// 11. 8-digit OTP validation: valid 8-digit code (e.g. '12345678')
+{
+  const ctrl = new CheckoutOtpController();
+  ctrl.otpDigits = ['1', '2', '3', '4', '5', '6', '7', '8'];
+  const res = ctrl.validateOtpToken();
+  assertTest(
+    "11. 8-digit OTP: valid 8-digit code accepted",
+    res.valid === true && res.token === "12345678"
+  );
+}
+
+// 12. 8-digit OTP validation: leading zeros preserved (e.g. '00472189', '00000000', '09812345')
+{
+  const ctrl = new CheckoutOtpController();
+  ctrl.otpDigits = ['0', '0', '4', '7', '2', '1', '8', '9'];
+  const res1 = ctrl.validateOtpToken();
+
+  ctrl.otpDigits = ['0', '0', '0', '0', '0', '0', '0', '0'];
+  const res2 = ctrl.validateOtpToken();
+
+  ctrl.otpDigits = ['0', '9', '8', '1', '2', '3', '4', '5'];
+  const res3 = ctrl.validateOtpToken();
+
+  assertTest(
+    "12. 8-digit OTP: leading zeros preserved (00472189, 00000000, 09812345)",
+    res1.valid === true && res1.token === "00472189" &&
+    res2.valid === true && res2.token === "00000000" &&
+    res3.valid === true && res3.token === "09812345"
+  );
+}
+
+// 13. 8-digit OTP validation: invalid lengths rejected (4-, 5-, 6-, 7-, and 9-digit)
+{
+  const ctrl = new CheckoutOtpController();
+  // 4 digits rejected
+  ctrl.otpDigits = ['1', '2', '3', '4'];
+  const res4 = ctrl.validateOtpToken();
+
+  // 5 digits rejected
+  ctrl.otpDigits = ['1', '2', '3', '4', '5'];
+  const res5 = ctrl.validateOtpToken();
+
+  // 6 digits rejected
+  ctrl.otpDigits = ['1', '2', '3', '4', '5', '6'];
+  const res6 = ctrl.validateOtpToken();
+
+  // 7 digits rejected
+  ctrl.otpDigits = ['1', '2', '3', '4', '5', '6', '7'];
+  const res7 = ctrl.validateOtpToken();
+
+  // Incomplete 8 slots (trailing empty)
+  ctrl.otpDigits = ['1', '2', '3', '4', '5', '6', '7', ''];
+  const resIncomplete = ctrl.validateOtpToken();
+
+  // 9 digits rejected
+  ctrl.otpDigits = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
+  const res9 = ctrl.validateOtpToken();
+
+  assertTest(
+    "13. 8-digit OTP: invalid lengths rejected (4-, 5-, 6-, 7-, and 9-digit)",
+    res4.valid === false && Boolean(res4.error?.includes("8-digit")) &&
+    res5.valid === false && Boolean(res5.error?.includes("8-digit")) &&
+    res6.valid === false && Boolean(res6.error?.includes("8-digit")) &&
+    res7.valid === false && Boolean(res7.error?.includes("8-digit")) &&
+    resIncomplete.valid === false &&
+    res9.valid === false
+  );
+}
+
+// 14. 8-digit OTP validation: non-numeric inputs rejected
+{
+  const ctrl = new CheckoutOtpController();
+  ctrl.otpDigits = ['1', '2', 'a', '4', '5', '6', '7', '8'];
+  const res = ctrl.validateOtpToken();
+  assertTest(
+    "14. 8-digit OTP: non-numeric inputs rejected",
+    res.valid === false && Boolean(res.error?.includes("8-digit"))
   );
 }
 

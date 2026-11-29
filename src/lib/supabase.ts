@@ -1,6 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import type { Session, User, AuthError } from '@supabase/supabase-js';
-import type { Product, BusinessInfo, ProductVariant, Order, CartItem } from '../data';
+import type { Product, BusinessInfo, ProductVariant, Order, CartItem, ShowcasePromotion } from '../data';
+export type { ShowcasePromotion };
 
 export type { Session, User, AuthError };
 
@@ -553,6 +554,7 @@ export async function sendEmailOtp(
 /**
  * Verify an 8-digit email OTP token with Supabase Auth.
  * On success, establishes an authenticated session and confirms the email address.
+ * Preserves leading zeros (e.g. '00472189').
  */
 export async function verifyEmailOtp(
   email: string,
@@ -2365,6 +2367,294 @@ export async function pollCashfreePaymentStatus(
 
   return 'awaiting_verification';
 }
+
+// ==============================================================================
+// HOMEPAGE SHOWCASE PROMOTIONS
+// ==============================================================================
+
+export interface CreateShowcasePromotionInput {
+  badge_text?: string | null;
+  heading: string;
+  description?: string | null;
+  image_url: string;
+  button_label?: string;
+  button_destination?: string;
+  featured_product_id?: number | null;
+  display_order?: number;
+  is_active?: boolean;
+}
+
+export interface UpdateShowcasePromotionInput {
+  badge_text?: string | null;
+  heading?: string;
+  description?: string | null;
+  image_url?: string;
+  button_label?: string;
+  button_destination?: string;
+  featured_product_id?: number | null;
+  display_order?: number;
+  is_active?: boolean;
+}
+
+/**
+ * Fetches all active homepage showcase promotions ordered by display_order.
+ * Used for customer-facing storefront presentation.
+ */
+export async function fetchActiveShowcasePromotions(): Promise<{
+  promotions: ShowcasePromotion[];
+  error: Error | null;
+}> {
+  if (!isSupabaseConfigured) {
+    return { promotions: [], error: null };
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('promotions')
+      .select('*')
+      .eq('is_active', true)
+      .order('display_order', { ascending: true })
+      .order('created_at', { ascending: true });
+
+    if (error) {
+      return { promotions: [], error: new Error(error.message || 'Failed to fetch active promotions.') };
+    }
+
+    return { promotions: (data as ShowcasePromotion[]) || [], error: null };
+  } catch (err) {
+    return {
+      promotions: [],
+      error: err instanceof Error ? err : new Error('Unexpected error while fetching active promotions.'),
+    };
+  }
+}
+
+/**
+ * Fetches all showcase promotions (active & inactive) for administrators.
+ * Ordered by display_order ascending.
+ */
+export async function fetchAllShowcasePromotionsAdmin(): Promise<{
+  promotions: ShowcasePromotion[];
+  error: Error | null;
+}> {
+  if (!isSupabaseConfigured) {
+    return { promotions: [], error: new Error('Supabase client is not configured.') };
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('promotions')
+      .select('*')
+      .order('display_order', { ascending: true })
+      .order('created_at', { ascending: true });
+
+    if (error) {
+      return { promotions: [], error: new Error(error.message || 'Failed to fetch promotions for admin.') };
+    }
+
+    return { promotions: (data as ShowcasePromotion[]) || [], error: null };
+  } catch (err) {
+    return {
+      promotions: [],
+      error: err instanceof Error ? err : new Error('Unexpected error while fetching promotions for admin.'),
+    };
+  }
+}
+
+/**
+ * Creates a new showcase promotion. Gated by RLS (public.is_admin()).
+ */
+export async function createShowcasePromotion(
+  input: CreateShowcasePromotionInput
+): Promise<{
+  promotion: ShowcasePromotion | null;
+  error: Error | null;
+}> {
+  if (!isSupabaseConfigured) {
+    return { promotion: null, error: new Error('Supabase client is not configured.') };
+  }
+
+  const cleanHeading = (input.heading || '').trim();
+  if (!cleanHeading) {
+    return { promotion: null, error: new Error('Promotion heading is required.') };
+  }
+
+  const cleanImageUrl = (input.image_url || '').trim();
+  if (!cleanImageUrl) {
+    return { promotion: null, error: new Error('Promotion image URL is required.') };
+  }
+
+  try {
+    const record = {
+      badge_text: input.badge_text ? input.badge_text.trim() : null,
+      heading: cleanHeading,
+      description: input.description ? input.description.trim() : null,
+      image_url: cleanImageUrl,
+      button_label: (input.button_label || 'Explore Treats').trim(),
+      button_destination: (input.button_destination || '/shop').trim(),
+      featured_product_id: typeof input.featured_product_id === 'number' ? input.featured_product_id : null,
+      display_order: typeof input.display_order === 'number' ? input.display_order : 0,
+      is_active: input.is_active ?? true,
+    };
+
+    const { data, error } = await supabase
+      .from('promotions')
+      .insert(record)
+      .select('*')
+      .single();
+
+    if (error) {
+      return { promotion: null, error: new Error(error.message || 'Failed to create promotion.') };
+    }
+
+    return { promotion: data as ShowcasePromotion, error: null };
+  } catch (err) {
+    return {
+      promotion: null,
+      error: err instanceof Error ? err : new Error('Unexpected error while creating promotion.'),
+    };
+  }
+}
+
+/**
+ * Updates an existing showcase promotion by ID. Gated by RLS (public.is_admin()).
+ */
+export async function updateShowcasePromotion(
+  id: string,
+  updates: UpdateShowcasePromotionInput
+): Promise<{
+  promotion: ShowcasePromotion | null;
+  error: Error | null;
+}> {
+  if (!isSupabaseConfigured) {
+    return { promotion: null, error: new Error('Supabase client is not configured.') };
+  }
+
+  const cleanId = (id || '').trim();
+  if (!cleanId) {
+    return { promotion: null, error: new Error('Valid promotion ID is required.') };
+  }
+
+  try {
+    const payload: Record<string, unknown> = {};
+
+    if (updates.badge_text !== undefined) payload.badge_text = updates.badge_text ? updates.badge_text.trim() : null;
+    if (updates.heading !== undefined) {
+      const h = updates.heading.trim();
+      if (!h) return { promotion: null, error: new Error('Promotion heading cannot be empty.') };
+      payload.heading = h;
+    }
+    if (updates.description !== undefined) payload.description = updates.description ? updates.description.trim() : null;
+    if (updates.image_url !== undefined) {
+      const img = updates.image_url.trim();
+      if (!img) return { promotion: null, error: new Error('Promotion image URL cannot be empty.') };
+      payload.image_url = img;
+    }
+    if (updates.button_label !== undefined) payload.button_label = updates.button_label.trim() || 'Explore Treats';
+    if (updates.button_destination !== undefined) payload.button_destination = updates.button_destination.trim() || '/shop';
+    if (updates.featured_product_id !== undefined) payload.featured_product_id = updates.featured_product_id;
+    if (updates.display_order !== undefined) payload.display_order = updates.display_order;
+    if (updates.is_active !== undefined) payload.is_active = updates.is_active;
+
+    const { data, error } = await supabase
+      .from('promotions')
+      .update(payload)
+      .eq('id', cleanId)
+      .select('*')
+      .single();
+
+    if (error) {
+      return { promotion: null, error: new Error(error.message || 'Failed to update promotion.') };
+    }
+
+    return { promotion: data as ShowcasePromotion, error: null };
+  } catch (err) {
+    return {
+      promotion: null,
+      error: err instanceof Error ? err : new Error('Unexpected error while updating promotion.'),
+    };
+  }
+}
+
+/**
+ * Deletes a showcase promotion by ID. Gated by RLS (public.is_admin()).
+ */
+export async function deleteShowcasePromotion(
+  id: string
+): Promise<{
+  success: boolean;
+  error: Error | null;
+}> {
+  if (!isSupabaseConfigured) {
+    return { success: false, error: new Error('Supabase client is not configured.') };
+  }
+
+  const cleanId = (id || '').trim();
+  if (!cleanId) {
+    return { success: false, error: new Error('Valid promotion ID is required.') };
+  }
+
+  try {
+    const { error } = await supabase
+      .from('promotions')
+      .delete()
+      .eq('id', cleanId);
+
+    if (error) {
+      return { success: false, error: new Error(error.message || 'Failed to delete promotion.') };
+    }
+
+    return { success: true, error: null };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err : new Error('Unexpected error while deleting promotion.'),
+    };
+  }
+}
+
+/**
+ * Batch updates the display_order of multiple showcase promotions.
+ * Gated by RLS (public.is_admin()).
+ */
+export async function updateShowcasePromotionsOrder(
+  orderedItems: Array<{ id: string; display_order: number }>
+): Promise<{
+  success: boolean;
+  error: Error | null;
+}> {
+  if (!isSupabaseConfigured) {
+    return { success: false, error: new Error('Supabase client is not configured.') };
+  }
+
+  if (!Array.isArray(orderedItems) || orderedItems.length === 0) {
+    return { success: true, error: null };
+  }
+
+  try {
+    const updates = orderedItems.map(item =>
+      supabase
+        .from('promotions')
+        .update({ display_order: item.display_order })
+        .eq('id', item.id)
+    );
+
+    const results = await Promise.all(updates);
+    const firstError = results.find(r => r.error)?.error;
+
+    if (firstError) {
+      return { success: false, error: new Error(firstError.message || 'Failed to update promotion order.') };
+    }
+
+    return { success: true, error: null };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err : new Error('Unexpected error while reordering promotions.'),
+    };
+  }
+}
+
 
 
 

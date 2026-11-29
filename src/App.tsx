@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
-import { categories, initialProducts, initialOrders, money, steps, defaultBusinessInfo } from './data';
-import type { Product, CartItem, Order, BusinessInfo } from './data';
+import { categories, initialProducts, initialOrders, money, steps, defaultBusinessInfo, DEFAULT_HERO_SLIDE } from './data';
+import type { Product, CartItem, Order, BusinessInfo, ShowcasePromotion } from './data';
 import {
   supabase,
   getCurrentSession,
@@ -44,6 +44,12 @@ import {
   AdminCategory,
   initiateCashfreeCheckoutSession,
   pollCashfreePaymentStatus,
+  fetchActiveShowcasePromotions,
+  fetchAllShowcasePromotionsAdmin,
+  createShowcasePromotion,
+  updateShowcasePromotion,
+  deleteShowcasePromotion,
+  updateShowcasePromotionsOrder,
 } from './lib/supabase';
 import { AddressMapPicker } from './components/AddressMapPicker';
 import type { ReverseGeocodeResult } from './lib/geocoding';
@@ -102,6 +108,13 @@ function Icon({ name, className = '' }: { name: string; className?: string }) {
     menu: <path d="M3 6h18M3 12h18M3 18h18" />,
     refresh: <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8m0 0V3m0 5h5M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16m0 0v5m0-5h-5" />,
     mail: <><rect width="20" height="16" x="2" y="4" rx="2" /><path d="m22 7-10 6L2 7" /></>,
+    calendar: <><rect width="18" height="18" x="3" y="4" rx="2" /><path d="M16 2v4M8 2v4M3 10h18" /></>,
+    clock: <><circle cx="12" cy="12" r="10" /><path d="M12 6v6l4 2" /></>,
+    card: <><rect width="20" height="14" x="2" y="5" rx="2" /><line x1="2" x2="22" y1="10" y2="10" /></>,
+    image: <><rect width="18" height="18" x="3" y="3" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="m21 15-5-5L5 21" /></>,
+    sparkles: <><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z" /></>,
+    'chevron-left': <path d="m15 18-6-6 6-6" />,
+    'chevron-right': <path d="m9 18 6-6-6-6" />,
   };
   return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" className={`w-5 h-5 shrink-0 ${className}`} aria-hidden="true">{paths[name] || paths.cake}</svg>;
 }
@@ -538,6 +551,58 @@ function generateOrderId(existingOrders: Order[]): string {
   return id;
 }
 
+function getKolkataDate(offsetDays = 0): string {
+  const d = new Date(Date.now() + offsetDays * 86400000);
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(d);
+}
+
+function normalizeDateStr(dateStr?: string | null): string {
+  if (!dateStr) return '';
+  const trimmed = dateStr.trim();
+  if (!trimmed) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const parsed = Date.parse(trimmed);
+  if (!Number.isNaN(parsed)) {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date(parsed));
+  }
+  return '';
+}
+
+function formatDeliveryDate(dateStr?: string | null): string {
+  const norm = normalizeDateStr(dateStr);
+  if (!norm) return dateStr || 'Standard delivery';
+  const [y, m, d] = norm.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.toLocaleDateString('en-IN', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    timeZone: 'UTC',
+  });
+}
+
+function parseTimeSlotToMinutes(timeStr?: string | null): number {
+  if (!timeStr) return 9999;
+  const match = timeStr.match(/^(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?/i);
+  if (!match) return 9999;
+  let hours = parseInt(match[1], 10);
+  const minutes = match[2] ? parseInt(match[2], 10) : 0;
+  const period = match[3] ? match[3].toUpperCase() : null;
+  if (period === 'PM' && hours < 12) hours += 12;
+  if (period === 'AM' && hours === 12) hours = 0;
+  return hours * 60 + minutes;
+}
+
 const emptyProfile = { name: '', email: '', phone: '', address: '' };
 
 function useLocal<T>(key: string, initial: T, onError?: (msg: string) => void) {
@@ -564,8 +629,11 @@ function useLocal<T>(key: string, initial: T, onError?: (msg: string) => void) {
   }, [key, value, onError]);
   return [value, setValue] as const;
 }
-const button = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-md bg-[#734738] px-6 py-3 text-sm font-medium text-white transition hover:bg-[#513023] focus-visible:ring-2 focus-visible:ring-[#b76b64] cursor-pointer disabled:opacity-60';
-const field = 'min-h-11 w-full rounded-md border border-[#ded3c9] bg-white px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-[#ba7770]';
+const buttonPrimary = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-[#734738] px-6 py-3 text-sm font-medium text-white transition hover:bg-[#513023] focus-visible:ring-2 focus-visible:ring-[#b76b64] cursor-pointer disabled:opacity-60';
+const buttonSecondary = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-[#b9a08e] bg-transparent px-5 py-2.5 text-sm font-medium text-[#734738] transition hover:bg-[#faf6ef] focus-visible:ring-2 focus-visible:ring-[#b76b64] cursor-pointer disabled:opacity-50';
+const buttonGhost = 'inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium text-[#734738] transition hover:bg-[#f6efe6] hover:text-[#513023] focus-visible:ring-2 focus-visible:ring-[#b76b64] cursor-pointer disabled:opacity-50';
+const button = buttonPrimary;
+const field = 'min-h-11 w-full rounded-lg border border-[#ded3c9] bg-white px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-[#ba7770]';
 function Field({ label, children }: { label: string; children: ReactNode }) { return <label className="grid gap-2 text-sm text-[#644d43]">{label}{children}</label>; }
 function Modal({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -624,7 +692,7 @@ interface ProductCardProps {
 }
 
 function ProductCard({ product: p, isWished, onOpen, onToggleWishlist, onAddToCart }: ProductCardProps) {
-  return <article className="group flex flex-col min-w-0 overflow-hidden rounded-xl border border-[#e9dfd5] bg-white transition duration-300 hover:-translate-y-1 hover:shadow-lg hover:shadow-[#5e3825]/5"><div className="relative aspect-[1.13] overflow-hidden bg-[#f1e9e2] shrink-0"><button className="block h-full w-full" onClick={() => onOpen(p)} aria-label={`View ${p.name}`}><Photo src={p.image} alt={p.name} className="h-full w-full object-cover transition duration-500 group-hover:scale-105" /></button>{p.bestseller && <span className="absolute left-2 top-2 sm:left-3 sm:top-3 rounded bg-[#fffaf1]/95 px-1.5 py-0.5 sm:px-2 sm:py-1 text-[10px] sm:text-xs font-medium text-[#6e4935] shadow-xs">Bestseller</span>}<button aria-label={isWished ? `Remove ${p.name} from wishlist` : `Save ${p.name}`} aria-pressed={isWished} onClick={() => onToggleWishlist(p.id)} className={`absolute right-1.5 top-1.5 sm:right-2 sm:top-2 flex min-h-10 min-w-10 sm:min-h-11 sm:min-w-11 items-center justify-center rounded-full bg-white/95 shadow-xs ${isWished ? 'text-[#a73c50]' : 'text-[#644d43]'}`}><Icon name="heart" className={`!h-4 !w-4 sm:!h-5 sm:!w-5 ${isWished ? 'fill-[#f7dce0]' : ''}`} /></button></div><div className="flex flex-1 flex-col p-3 sm:p-4"><div className="mb-1.5 sm:mb-2 flex items-center justify-between text-[11px] sm:text-xs text-[#76685d]"><span className="truncate">Freshly baked · Eggless</span><span className="flex items-center gap-1 shrink-0 ml-1"><Icon name="star" className="!h-3 !w-3 fill-[#9a6f35] text-[#9a6f35]" />{p.rating}</span></div><button onClick={() => onOpen(p)} className="min-h-10 sm:min-h-11 text-left font-serif text-base sm:text-lg md:text-xl leading-snug line-clamp-2 hover:text-[#734738]">{p.name}</button><div className="mt-auto pt-3 flex flex-wrap items-center justify-between gap-2"><div className="min-w-0"><span className="text-sm sm:text-base font-semibold">{money(p.price)}</span><span className="ml-1 text-[11px] sm:text-xs text-[#76685d]">/ 500g</span></div><button onClick={() => onAddToCart(p)} disabled={!p.available} className="min-h-9 sm:min-h-10 rounded-md border border-[#b9a08e] px-2.5 sm:px-3 text-xs sm:text-sm font-medium transition hover:bg-[#734738] hover:text-white disabled:cursor-not-allowed disabled:opacity-50">{p.available ? '+ Add' : 'Sold out'}</button></div></div></article>;
+  return <article className="group flex flex-col min-w-0 overflow-hidden rounded-xl border border-[#e9dfd5] bg-white transition duration-300 hover:-translate-y-1 hover:shadow-lg hover:shadow-[#5e3825]/5"><div className="relative aspect-[1.13] overflow-hidden bg-[#f1e9e2] shrink-0"><button className="block h-full w-full" onClick={() => onOpen(p)} aria-label={`View ${p.name}`}><Photo src={p.image} alt={p.name} className="h-full w-full object-cover transition duration-500 group-hover:scale-105" /></button>{p.bestseller && <span className="absolute left-2 top-2 sm:left-3 sm:top-3 rounded bg-[#fffaf1]/95 px-1.5 py-0.5 sm:px-2 sm:py-1 text-[10px] sm:text-xs font-medium text-[#6e4935] shadow-xs">Bestseller</span>}<button aria-label={isWished ? `Remove ${p.name} from wishlist` : `Save ${p.name}`} aria-pressed={isWished} onClick={() => onToggleWishlist(p.id)} className={`absolute right-1.5 top-1.5 sm:right-2 sm:top-2 flex min-h-10 min-w-10 sm:min-h-11 sm:min-w-11 items-center justify-center rounded-full bg-white/95 shadow-xs ${isWished ? 'text-[#a73c50]' : 'text-[#644d43]'}`}><Icon name="heart" className={`!h-4 !w-4 sm:!h-5 sm:!w-5 ${isWished ? 'fill-[#f7dce0]' : ''}`} /></button></div><div className="flex flex-1 flex-col p-3 sm:p-4"><div className="mb-1.5 sm:mb-2 flex items-center justify-between text-[11px] sm:text-xs text-[#79695c]"><span className="truncate">Freshly baked · Eggless</span><span className="flex items-center gap-1 shrink-0 ml-1"><Icon name="star" className="!h-3 !w-3 fill-[#9a6f35] text-[#9a6f35]" />{p.rating}</span></div><button onClick={() => onOpen(p)} className="min-h-10 sm:min-h-11 text-left font-serif text-base sm:text-lg md:text-xl leading-snug line-clamp-2 hover:text-[#734738]">{p.name}</button><div className="mt-auto pt-3 flex flex-wrap items-center justify-between gap-2"><div className="min-w-0"><span className="text-sm sm:text-base font-semibold">{money(p.price)}</span><span className="ml-1 text-[11px] sm:text-xs text-[#79695c]">/ 500g</span></div><button onClick={() => onAddToCart(p)} disabled={!p.available} className="min-h-9 sm:min-h-10 rounded-lg bg-[#734738] px-3 sm:px-4 text-xs sm:text-sm font-medium text-white shadow-xs transition hover:bg-[#513023] focus-visible:ring-2 focus-visible:ring-[#b76b64] active:scale-95 disabled:cursor-not-allowed disabled:bg-stone-200 disabled:text-stone-500 disabled:opacity-60 disabled:shadow-none">{p.available ? '+ Add' : 'Sold out'}</button></div></div></article>;
 }
 
 const normalizePath = (raw: string) => {
@@ -744,7 +812,29 @@ export default function App() {
   const [isUploadingCategoryImage, setIsUploadingCategoryImage] = useState(false);
   const [deletingCategoryId, setDeletingCategoryId] = useState<string | null>(null);
   const [togglingCategoryId, setTogglingCategoryId] = useState<string | null>(null);
+
+  // Admin Homepage Showcase State
+  const [showcasePromotions, setShowcasePromotions] = useState<ShowcasePromotion[]>([]);
+  const [showcaseLoading, setShowcaseLoading] = useState(false);
+  const [showcaseError, setShowcaseError] = useState<string | null>(null);
+
+  // Customer Homepage Showcase State
+  const [customerPromotions, setCustomerPromotions] = useState<ShowcasePromotion[]>([]);
+  const [customerPromotionsLoading, setCustomerPromotionsLoading] = useState(false);
+  const [activeSlideIndex, setActiveSlideIndex] = useState(0);
+  const [isCarouselPaused, setIsCarouselPaused] = useState(false);
+  const touchStartXRef = useRef<number | null>(null);
+  const touchEndXRef = useRef<number | null>(null);
+  const [editShowcase, setEditShowcase] = useState<ShowcasePromotion | null>(null);
+  const [isNewShowcase, setIsNewShowcase] = useState(false);
+  const [isSavingShowcase, setIsSavingShowcase] = useState(false);
+  const [isUploadingShowcaseImage, setIsUploadingShowcaseImage] = useState(false);
+  const [deletingShowcaseId, setDeletingShowcaseId] = useState<string | null>(null);
+  const [togglingShowcaseId, setTogglingShowcaseId] = useState<string | null>(null);
+  const [reorderingShowcaseId, setReorderingShowcaseId] = useState<string | null>(null);
   const [detail, setDetail] = useState<Order | null>(null);
+  const [deliveryDateFilter, setDeliveryDateFilter] = useState<'all' | 'today' | 'tomorrow' | 'next7' | 'custom'>('all');
+  const [customDeliveryDate, setCustomDeliveryDate] = useState<string>('');
   const [sound, setSound] = useLocal('crumb-sound-v1', false);
   const [soundType, setSoundType] = useLocal<NotificationSoundId>('crumb-sound-type-v1', 'classic-bell');
   const [soundVolume, setSoundVolume] = useLocal<number>('crumb-sound-volume-v1', 75);
@@ -1076,6 +1166,16 @@ export default function App() {
     setCheckoutDraft({ ...defaultCheckoutDraft });
     clearCheckoutDraftFromStorage(targetUserId);
   };
+
+  // Ensure COD is selected whenever online payment is disabled
+  useEffect(() => {
+    if (!business?.isOnlinePaymentEnabled) {
+      const currentMethod = (checkoutDraft.paymentMethod || '').toLowerCase();
+      if (currentMethod.includes('cashfree') || currentMethod.includes('online')) {
+        updateCheckoutDraft({ paymentMethod: 'Cash on delivery' });
+      }
+    }
+  }, [business?.isOnlinePaymentEnabled, checkoutDraft.paymentMethod]);
 
   // Pre-fill empty checkout draft fields from authenticated profile without overwriting entered values
   useEffect(() => {
@@ -2011,9 +2111,49 @@ export default function App() {
     }
   };
 
+  // Customer Homepage Showcase Loader
+  const loadCustomerPromotions = async () => {
+    setCustomerPromotionsLoading(true);
+    try {
+      const { promotions, error } = await fetchActiveShowcasePromotions();
+      if (error) {
+        // Fallback to empty (which triggers DEFAULT_HERO_SLIDE)
+        setCustomerPromotions([]);
+      } else {
+        setCustomerPromotions(promotions || []);
+      }
+    } catch {
+      setCustomerPromotions([]);
+    } finally {
+      setCustomerPromotionsLoading(false);
+    }
+  };
+
   useEffect(() => {
     loadCatalogueAndSettings();
+    loadCustomerPromotions();
   }, []);
+
+  // Compute Active Showcase Hero Slides (Permanent Fallback Guaranteed)
+  const activeHeroSlides = customerPromotions.length > 0 ? customerPromotions : [DEFAULT_HERO_SLIDE];
+
+  // Carousel Auto-rotation Timer with Pause Control
+  useEffect(() => {
+    if (activeHeroSlides.length <= 1 || isCarouselPaused) return;
+
+    const interval = setInterval(() => {
+      setActiveSlideIndex(curr => (curr + 1) % activeHeroSlides.length);
+    }, 5500);
+
+    return () => clearInterval(interval);
+  }, [activeHeroSlides.length, isCarouselPaused]);
+
+  // Keep activeSlideIndex within valid bounds when slides change
+  useEffect(() => {
+    if (activeSlideIndex >= activeHeroSlides.length) {
+      setActiveSlideIndex(0);
+    }
+  }, [activeHeroSlides.length, activeSlideIndex]);
 
   useEffect(() => {
     if (path === '/track-order') {
@@ -2905,10 +3045,42 @@ export default function App() {
   }, []);
   const go = (p: string) => { location.hash = p; };
   const shop = (cat = 'All treats') => { setCategory(cat); setQuery(''); go('/shop'); };
+
+  // Showcase Promotion CTA Navigation Handler
+  const handleShowcaseCtaClick = (promo: ShowcasePromotion) => {
+    // 1. If a featured product is attached, attempt to open the product modal
+    if (promo.featured_product_id) {
+      const prod = products.find(p => p.id === promo.featured_product_id);
+      if (prod) {
+        openProduct(prod);
+        return;
+      }
+    }
+
+    // 2. Safe internal destination handling
+    const dest = (promo.button_destination || '').trim();
+    if (!dest || dest === '/' || dest === '#/' || dest === '#') {
+      go('/');
+      return;
+    }
+
+    if (dest === '/shop' || dest.startsWith('/shop')) {
+      shop();
+      return;
+    }
+
+    // Sanitize destination to internal hash paths only
+    const cleanDest = dest.startsWith('#') ? dest.slice(1) : dest;
+    if (cleanDest.startsWith('/')) {
+      go(cleanDest);
+    } else {
+      shop();
+    }
+  };
   const isAdmin = path.startsWith('/admin');
   const isAccount = path.startsWith('/account');
   const customerRoutes = ['/', '/shop', '/cart', '/checkout', '/about', '/contact', '/account', '/account/profile', '/account/orders', '/account/addresses', '/track-order'];
-  const adminRoutes = ['/admin', '/admin/orders', '/admin/products', '/admin/categories', '/admin/customers', '/admin/offers-coupons', '/admin/reports', '/admin/settings'];
+  const adminRoutes = ['/admin', '/admin/orders', '/admin/products', '/admin/categories', '/admin/showcase', '/admin/customers', '/admin/offers-coupons', '/admin/reports', '/admin/settings'];
   const isKnownCustomerRoute = customerRoutes.includes(path) || path === '/order-success';
   const isKnownAdminRoute = adminRoutes.includes(path);
   const isItemAvailable = (item: CartItem) => {
@@ -2926,6 +3098,28 @@ export default function App() {
   const total = subtotal + delivery - savings;
   const pending = adminOrders.filter(o => o.status === 0 && o.rawStatus !== 'awaiting_payment');
   const newCount = adminOrders.filter(o => o.createdAt > seen && !o.sample).length;
+
+  const todayStr = getKolkataDate(0);
+  const tomorrowStr = getKolkataDate(1);
+  const next7DaysStr = getKolkataDate(7);
+
+  const activeAdminOrdersForDelivery = adminOrders.filter(o => o.status !== -1);
+  const todayDeliveryOrders = activeAdminOrdersForDelivery.filter(o => normalizeDateStr(o.date) === todayStr);
+  const tomorrowDeliveryOrders = activeAdminOrdersForDelivery.filter(o => normalizeDateStr(o.date) === tomorrowStr);
+  const next7DaysDeliveryOrders = activeAdminOrdersForDelivery.filter(o => {
+    const nd = normalizeDateStr(o.date);
+    return nd >= todayStr && nd <= next7DaysStr;
+  });
+  const overdueDeliveryOrders = activeAdminOrdersForDelivery.filter(o => {
+    const nd = normalizeDateStr(o.date);
+    return Boolean(nd && nd < todayStr && o.status !== 5);
+  });
+
+  const todayDeliveryCount = todayDeliveryOrders.length;
+  const tomorrowDeliveryCount = tomorrowDeliveryOrders.length;
+  const next7DaysDeliveryCount = next7DaysDeliveryOrders.length;
+  const overdueDeliveryCount = overdueDeliveryOrders.length;
+
   const filteredAdminOrders = adminOrders.filter(o => {
     const q = query.trim().toLowerCase();
     const matchesQuery = !q || `${o.id} ${o.customer} ${o.phone} ${o.email || ''}`.toLowerCase().includes(q);
@@ -2937,7 +3131,34 @@ export default function App() {
         : category === 'Delivered'
         ? o.status === 5
         : true;
-    return matchesQuery && matchesStatus;
+
+    const normOrderDate = normalizeDateStr(o.date);
+    let matchesDeliveryDate = true;
+    if (deliveryDateFilter === 'today') {
+      matchesDeliveryDate = normOrderDate === todayStr;
+    } else if (deliveryDateFilter === 'tomorrow') {
+      matchesDeliveryDate = normOrderDate === tomorrowStr;
+    } else if (deliveryDateFilter === 'next7') {
+      matchesDeliveryDate = Boolean(normOrderDate && normOrderDate >= todayStr && normOrderDate <= next7DaysStr);
+    } else if (deliveryDateFilter === 'custom') {
+      matchesDeliveryDate = Boolean(customDeliveryDate ? normOrderDate === customDeliveryDate : true);
+    }
+
+    return matchesQuery && matchesStatus && matchesDeliveryDate;
+  }).sort((a, b) => {
+    if (deliveryDateFilter !== 'all') {
+      const aDate = normalizeDateStr(a.date) || '9999-99-99';
+      const bDate = normalizeDateStr(b.date) || '9999-99-99';
+      if (aDate !== bDate) {
+        return aDate.localeCompare(bDate);
+      }
+      const aTime = parseTimeSlotToMinutes(a.time);
+      const bTime = parseTimeSlotToMinutes(b.time);
+      if (aTime !== bTime) {
+        return aTime - bTime;
+      }
+    }
+    return 0;
   });
   const visibleProducts = products.filter(p => (category === 'All treats' || (category === 'Wishlist' ? wishlist.includes(p.id) : p.category === category || p.tags.includes(category))) && p.name.toLowerCase().includes(query.toLowerCase()) && (!stockOnly || p.available)).sort((a, b) => sort === 'Price: low to high' ? a.price - b.price : sort === 'Price: high to low' ? b.price - a.price : sort === 'Top rated' ? b.rating - a.rating : Number(b.bestseller) - Number(a.bestseller));
   const addToCart = (p: Product, custom = false) => {
@@ -4019,16 +4240,279 @@ export default function App() {
     }
   };
 
+  // Admin Homepage Showcase Handlers
+  const loadAdminShowcase = async () => {
+    if (!signedIn || !isStaffOrAdmin) return;
+    setShowcaseLoading(true);
+    setShowcaseError(null);
+    try {
+      const { promotions, error } = await fetchAllShowcasePromotionsAdmin();
+      if (error) {
+        // Table not existing yet or permissions
+        const msg = error.message || '';
+        if (msg.toLowerCase().includes('relation') && msg.toLowerCase().includes('does not exist')) {
+          setShowcaseError('The promotions database table is pending migration. Showcase promotions will activate once database migration is applied.');
+        } else {
+          setShowcaseError(msg || 'Unable to load showcase promotions from database.');
+        }
+        setShowcasePromotions([]);
+      } else {
+        setShowcasePromotions(promotions || []);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to connect to showcase service.';
+      setShowcaseError(msg);
+      setShowcasePromotions([]);
+    } finally {
+      setShowcaseLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (path === '/admin/showcase' && signedIn && isStaffOrAdmin) {
+      loadAdminShowcase();
+    }
+  }, [path, signedIn, isStaffOrAdmin]);
+
+  const handleToggleShowcaseActive = async (promo: ShowcasePromotion) => {
+    if (!signedIn || !isAdminUser) {
+      notify('Administrator authorization is required to modify promotion visibility.');
+      return;
+    }
+    if (togglingShowcaseId === promo.id) return;
+    setTogglingShowcaseId(promo.id);
+    const targetStatus = !promo.is_active;
+
+    try {
+      const { promotion, error } = await updateShowcasePromotion(promo.id, {
+        is_active: targetStatus,
+      });
+
+      if (error || !promotion) {
+        notify(`Error: ${error?.message || 'Failed to update promotion visibility.'}`);
+        return;
+      }
+
+      notify(`Promotion "${promo.heading}" is now ${targetStatus ? 'Active on homepage' : 'Draft / Hidden'}.`);
+      await loadAdminShowcase();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'An unexpected error occurred.';
+      notify(`Error: ${msg}`);
+    } finally {
+      setTogglingShowcaseId(null);
+    }
+  };
+
+  const handleDeleteShowcase = async (promo: ShowcasePromotion) => {
+    if (!signedIn || !isAdminUser) {
+      notify('Administrator authorization is required to delete promotions.');
+      return;
+    }
+    if (deletingShowcaseId === promo.id) return;
+
+    if (!window.confirm(`Are you sure you want to delete the promotion "${promo.heading}"?\n\nThis cannot be undone.`)) {
+      return;
+    }
+
+    setDeletingShowcaseId(promo.id);
+    notify(`Deleting promotion "${promo.heading}"...`);
+
+    try {
+      const { success, error } = await deleteShowcasePromotion(promo.id);
+      if (error || !success) {
+        notify(`Error: ${error?.message || 'Failed to delete promotion.'}`);
+        return;
+      }
+
+      notify(`Promotion "${promo.heading}" removed successfully.`);
+      await loadAdminShowcase();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'An error occurred during removal.';
+      notify(`Error: ${msg}`);
+    } finally {
+      setDeletingShowcaseId(null);
+    }
+  };
+
+  const handleMoveShowcaseOrder = async (promo: ShowcasePromotion, direction: 'up' | 'down') => {
+    if (!signedIn || !isAdminUser) {
+      notify('Administrator authorization is required to reorder promotions.');
+      return;
+    }
+    if (reorderingShowcaseId) return;
+
+    const sorted = [...showcasePromotions].sort((a, b) => a.display_order - b.display_order);
+    const currentIndex = sorted.findIndex(p => p.id === promo.id);
+    if (currentIndex < 0) return;
+
+    const targetIndex = direction === 'up' ? currentIndex - 1 : currentIndex + 1;
+    if (targetIndex < 0 || targetIndex >= sorted.length) return;
+
+    const otherPromo = sorted[targetIndex];
+    setReorderingShowcaseId(promo.id);
+
+    try {
+      const currentOrder = promo.display_order;
+      const otherOrder = otherPromo.display_order;
+      const safeOtherOrder = currentOrder === otherOrder ? (direction === 'up' ? currentOrder + 1 : currentOrder - 1) : otherOrder;
+
+      const { success, error } = await updateShowcasePromotionsOrder([
+        { id: promo.id, display_order: safeOtherOrder },
+        { id: otherPromo.id, display_order: currentOrder },
+      ]);
+
+      if (error || !success) {
+        notify(`Error reordering promotions: ${error?.message || 'Update failed'}`);
+        return;
+      }
+
+      await loadAdminShowcase();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to reorder promotions.';
+      notify(`Error: ${msg}`);
+    } finally {
+      setReorderingShowcaseId(null);
+    }
+  };
+
+  const handleSaveShowcase = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!editShowcase) return;
+
+    if (!signedIn || !isAdminUser) {
+      notify('Administrator authorization is required to create or modify promotions.');
+      return;
+    }
+
+    if (isSavingShowcase) return;
+
+    const data = new FormData(e.currentTarget);
+    const rawHeading = String(data.get('heading') || '').trim();
+    const rawBadge = String(data.get('badge_text') || '').trim();
+    const rawDesc = String(data.get('description') || '').trim();
+    const rawImage = String(editShowcase.image_url || '').trim();
+    const rawButtonLabel = String(data.get('button_label') || '').trim() || 'Explore Treats';
+    const rawDestination = String(data.get('button_destination') || '').trim() || '/shop';
+    const rawFeaturedProduct = String(data.get('featured_product_id') || '').trim();
+    const featuredId = rawFeaturedProduct && !isNaN(Number(rawFeaturedProduct)) ? Number(rawFeaturedProduct) : null;
+    const rawOrder = Number(data.get('display_order')) || 0;
+    const isActive = data.has('is_active');
+
+    if (!rawHeading) {
+      notify('Please enter a promotion heading.');
+      return;
+    }
+
+    if (!rawImage) {
+      notify('Please upload a promotional image.');
+      return;
+    }
+
+    // Validate internal destination
+    const allowedPrefixes = ['/', '/shop', '#/', '#/shop'];
+    const isSafeDestination =
+      allowedPrefixes.some(pref => rawDestination.startsWith(pref)) ||
+      rawDestination.startsWith('/product/') ||
+      rawDestination.startsWith('#/product/');
+
+    if (!isSafeDestination || rawDestination.toLowerCase().startsWith('javascript:') || rawDestination.includes('://')) {
+      notify('Invalid button destination. Must be an internal path (e.g. /shop or a bakery category).');
+      return;
+    }
+
+    setIsSavingShowcase(true);
+
+    try {
+      if (isNewShowcase) {
+        const { promotion, error } = await createShowcasePromotion({
+          badge_text: rawBadge || null,
+          heading: rawHeading,
+          description: rawDesc || null,
+          image_url: rawImage,
+          button_label: rawButtonLabel,
+          button_destination: rawDestination,
+          featured_product_id: featuredId,
+          display_order: rawOrder,
+          is_active: isActive,
+        });
+
+        if (error || !promotion) {
+          notify(`Error: ${error?.message || 'Failed to create showcase promotion.'}`);
+          return;
+        }
+
+        notify(`Promotion "${rawHeading}" created successfully!`);
+      } else {
+        const { promotion, error } = await updateShowcasePromotion(editShowcase.id, {
+          badge_text: rawBadge || null,
+          heading: rawHeading,
+          description: rawDesc || null,
+          image_url: rawImage,
+          button_label: rawButtonLabel,
+          button_destination: rawDestination,
+          featured_product_id: featuredId,
+          display_order: rawOrder,
+          is_active: isActive,
+        });
+
+        if (error || !promotion) {
+          notify(`Error: ${error?.message || 'Failed to update showcase promotion.'}`);
+          return;
+        }
+
+        notify(`Promotion "${rawHeading}" updated successfully!`);
+      }
+
+      await loadAdminShowcase();
+      setEditShowcase(null);
+      setIsNewShowcase(false);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'An error occurred while saving promotion.';
+      notify(`Error: ${msg}`);
+    } finally {
+      setIsSavingShowcase(false);
+    }
+  };
+
   const toggleWishlist = (id: number) => {
     setWishlist(old => old.includes(id) ? old.filter(x => x !== id) : [...old, id]);
   };
-  const heading = (eyebrow: string, title: string, desc?: string) => <div className="mb-6 sm:mb-8"><p className="mb-1.5 sm:mb-2 text-[10px] sm:text-xs font-semibold uppercase tracking-[.2em] text-[#9b6255]">{eyebrow}</p><h1 className="font-serif text-2xl xs:text-3xl sm:text-4xl md:text-5xl leading-tight text-[#432e26]">{title}</h1>{desc && <p className="mt-2 sm:mt-3 text-xs sm:text-sm leading-relaxed text-[#776457] max-w-2xl">{desc}</p>}</div>;
-  const logo = <a href="#/" className="flex shrink-0 items-center gap-2 sm:gap-3 min-w-0" aria-label={`${business.name} home`}><span className="flex h-9 w-9 sm:h-11 sm:w-11 shrink-0 items-center justify-center rounded-full border border-[#b99778] bg-[#faf6ef]"><Icon name="cake" className="!h-5 !w-5 sm:!h-7 sm:!w-7 text-[#8b6244]" /></span><span className="min-w-0"><span className="block font-serif text-sm xs:text-base sm:text-lg md:text-xl font-medium leading-tight tracking-tight text-[#432e26] truncate max-w-[140px] xs:max-w-[190px] sm:max-w-[280px] md:max-w-none">{business.name}</span><span className="mt-0.5 block text-[8px] sm:text-[10px] uppercase tracking-[.15em] sm:tracking-[.25em] text-[#7b6250] truncate">{business.tagline}</span></span></a>;
+  const heading = (eyebrow: string, title: string, desc?: string) => <div className="mb-6 sm:mb-8"><p className="mb-1.5 sm:mb-2 text-[10px] sm:text-xs font-semibold uppercase tracking-[.2em] text-[#9b6255]">{eyebrow}</p><h1 className="font-serif text-2xl xs:text-3xl sm:text-4xl md:text-5xl leading-tight text-[#432e26]">{title}</h1>{desc && <p className="mt-2 sm:mt-3 text-xs sm:text-sm leading-relaxed text-[#79695c] max-w-2xl">{desc}</p>}</div>;
+  const logo = <a href="#/" className="flex shrink-0 items-center gap-1.5 xs:gap-2 sm:gap-3 min-w-0" aria-label={`${business.name} home`}><span className="flex h-9 w-9 sm:h-11 sm:w-11 shrink-0 items-center justify-center rounded-full border border-[#b99778] bg-[#faf6ef]"><Icon name="cake" className="!h-5 !w-5 sm:!h-7 sm:!w-7 text-[#8b6244]" /></span><span className="min-w-0"><span className="block font-serif text-[13px] xs:text-base sm:text-lg md:text-xl font-medium leading-tight tracking-tight text-[#432e26] truncate max-w-[175px] xs:max-w-[200px] sm:max-w-[280px] md:max-w-none">{business.name}</span><span className="mt-0.5 block text-[9px] sm:text-[11px] uppercase tracking-[.15em] sm:tracking-[.25em] text-[#79695c] truncate">{business.tagline}</span></span></a>;
   const orderList = (list: Order[], admin = false) => (
     <div className="space-y-4">
       {list.length ? (
         list.map(o => {
           const isHighlighted = admin && highlightedOrderId === o.id;
+
+          const normOrderDate = normalizeDateStr(o.date);
+          const isDeliveredOrCancelled = o.status === 5 || o.status === -1;
+          let deliveryBadge: { label: string; className: string } | null = null;
+
+          if (normOrderDate && !isDeliveredOrCancelled) {
+            if (normOrderDate === todayStr) {
+              deliveryBadge = {
+                label: 'DUE TODAY',
+                className: 'bg-amber-100 text-amber-900 border border-amber-300 font-bold',
+              };
+            } else if (normOrderDate === tomorrowStr) {
+              deliveryBadge = {
+                label: 'TOMORROW',
+                className: 'bg-[#fbf5ee] text-[#84563a] border-2 border-[#b8855a] font-bold shadow-2xs',
+              };
+            } else if (normOrderDate > todayStr) {
+              deliveryBadge = {
+                label: 'UPCOMING',
+                className: 'bg-blue-50 text-blue-800 border border-blue-200 font-medium',
+              };
+            } else if (normOrderDate < todayStr) {
+              deliveryBadge = {
+                label: 'OVERDUE',
+                className: 'bg-red-100 text-red-900 border border-red-300 font-bold animate-pulse',
+              };
+            }
+          }
+
           return (
             <div
               key={o.id}
@@ -4055,25 +4539,38 @@ export default function App() {
                       <span className="ml-2 font-medium text-amber-800">· Payment Pending</span>
                     )}
                   </p>
+                  {o.date && (
+                    <p className="mt-1 flex items-center gap-1.5 text-xs text-[#734738] font-medium">
+                      <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#b8855a]" />
+                      <span>Scheduled Delivery: <strong>{formatDeliveryDate(o.date)}</strong>{o.time ? ` (${o.time})` : ''}</span>
+                    </p>
+                  )}
                 </div>
-                <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${
-                  o.rawStatus === 'awaiting_payment' || o.status === -2
-                    ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                    : o.status === 5
-                    ? 'bg-green-50 text-green-800'
-                    : o.status === -1
-                    ? 'bg-red-50 text-red-800 border border-red-200'
-                    : 'bg-[#f9e9db] text-[#81552d]'
-                }`}>
-                  {o.rawStatus === 'awaiting_payment' || o.status === -2
-                    ? 'Awaiting Payment'
-                    : o.status === -1
-                    ? 'Rejected'
-                    : steps[o.status]}
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {deliveryBadge && (
+                    <span className={`rounded-full px-2.5 py-0.5 text-[11px] tracking-wide ${deliveryBadge.className}`}>
+                      {deliveryBadge.label}
+                    </span>
+                  )}
+                  <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${
+                    o.rawStatus === 'awaiting_payment' || o.status === -2
+                      ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                      : o.status === 5
+                      ? 'bg-green-50 text-green-800'
+                      : o.status === -1
+                      ? 'bg-red-50 text-red-800 border border-red-200'
+                      : 'bg-[#f9e9db] text-[#81552d]'
+                  }`}>
+                    {o.rawStatus === 'awaiting_payment' || o.status === -2
+                      ? 'Awaiting Payment'
+                      : o.status === -1
+                      ? 'Rejected'
+                      : steps[o.status]}
+                  </span>
+                </div>
               </div>
               <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#eee6dd] pt-3">
-                <p className="text-xs sm:text-sm text-[#76685d]">
+                <p className="text-xs sm:text-sm text-[#79695c]">
                   {o.items.map(p => `${p.qty} × ${p.name}`).join(', ')}
                 </p>
                 <button
@@ -4113,30 +4610,58 @@ export default function App() {
       ) : admin ? (
         <div className="rounded-xl border border-dashed border-[#d6c4b5] p-8 sm:p-12 text-center bg-white">
           <Icon name="bag" className="mx-auto mb-4 !h-10 !w-10 text-[#8b6244]" />
-          <h3 className="font-serif text-xl sm:text-2xl text-[#432e26]">No bakery orders found</h3>
-          <p className="my-3 text-xs sm:text-sm text-[#76685d]">
-            {query || (category && category !== 'All treats')
+          <h3 className="font-serif text-xl sm:text-2xl text-[#432e26]">
+            {deliveryDateFilter !== 'all' ? 'No scheduled orders found' : 'No bakery orders found'}
+          </h3>
+          <p className="my-3 text-xs sm:text-sm text-[#79695c]">
+            {deliveryDateFilter !== 'all'
+              ? `No orders are scheduled for ${
+                  deliveryDateFilter === 'today'
+                    ? `today (${formatDeliveryDate(todayStr)})`
+                    : deliveryDateFilter === 'tomorrow'
+                    ? `tomorrow (${formatDeliveryDate(tomorrowStr)})`
+                    : deliveryDateFilter === 'next7'
+                    ? 'the next 7 days'
+                    : customDeliveryDate
+                    ? formatDeliveryDate(customDeliveryDate)
+                    : 'the selected date'
+                }.`
+              : query || (category && category !== 'All treats')
               ? 'No orders match your search query or status filter.'
               : 'There are currently no customer or guest orders recorded in the database.'}
           </p>
-          <button className="min-h-11 rounded-md border border-[#b9a08e] px-5 text-xs sm:text-sm font-medium text-[#734738] hover:bg-[#faf6ef]" onClick={loadAdminOrders}>
-            Refresh orders
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            {deliveryDateFilter !== 'all' && (
+              <button
+                type="button"
+                className="min-h-11 rounded-lg bg-[#734738] px-5 text-xs sm:text-sm font-medium text-white hover:bg-[#5a362b] transition"
+                onClick={() => {
+                  setDeliveryDateFilter('all');
+                  setCustomDeliveryDate('');
+                }}
+              >
+                View all orders
+              </button>
+            )}
+            <button className="min-h-11 rounded-lg border border-[#b9a08e] px-5 text-xs sm:text-sm font-medium text-[#734738] hover:bg-[#faf6ef] transition" onClick={loadAdminOrders}>
+              Refresh orders
+            </button>
+          </div>
         </div>
       ) : (
         <div className="rounded-xl border border-dashed border-[#d6c4b5] p-8 sm:p-12 text-center">
           <Icon name="bag" className="mx-auto mb-4 !h-10 !w-10" />
           <h3 className="font-serif text-xl sm:text-2xl">Your next sweet memory starts here</h3>
-          <p className="my-3 text-xs sm:text-sm text-[#76685d]">You haven’t placed an order yet.</p>
+          <p className="my-3 text-xs sm:text-sm text-[#79695c]">You haven’t placed an order yet.</p>
           <button className={button} onClick={() => shop()}>Explore our bakes</button>
         </div>
       )}
     </div>
   );
   const realOrders = signedIn ? customerOrders : orders.filter(o => !o.sample && o.email.toLowerCase() === profile.email.toLowerCase());
-  const adminTabs = ['Overview', 'Orders', 'Products', 'Categories', 'Customers', 'Offers & Coupons', 'Reports', 'Settings'];
+  const adminTabs = ['Overview', 'Orders', 'Products', 'Categories', 'Showcase', 'Customers', 'Offers & Coupons', 'Reports', 'Settings'];
 
-  return <div className="min-h-screen overflow-x-hidden bg-[#fffdf9] font-sans text-[#432e26] selection:bg-[#f4ded5] [&_button]:cursor-pointer [&_button]:focus-visible:outline-none [&_button]:focus-visible:ring-2 [&_button]:focus-visible:ring-[#b77968] [&_a]:focus-visible:ring-2">
+  return <div className="min-h-screen overflow-x-clip bg-[#fffdf9] font-sans text-[#432e26] selection:bg-[#f4ded5] [&_button]:cursor-pointer [&_button]:focus-visible:outline-none [&_button]:focus-visible:ring-2 [&_button]:focus-visible:ring-[#b77968] [&_a]:focus-visible:ring-2">
     {!isAdmin ? (
       <>
         <div className="bg-[#754936] px-3 py-2 sm:px-4 sm:py-2.5 text-center text-[11px] sm:text-xs tracking-wide text-[#fff9ee]">
@@ -4152,38 +4677,57 @@ export default function App() {
           </aside>
         )}
         <header className="border-b border-[#e9e0d6] bg-[#fffdf9] sticky top-0 z-40">
-          <div className="mx-auto flex max-w-[1360px] items-center justify-between gap-2 sm:gap-5 px-3 sm:px-6 py-3 sm:py-4 lg:px-12">
+          <div className="mx-auto flex max-w-[1360px] items-center justify-between gap-1.5 xs:gap-2 sm:gap-5 px-2 xs:px-3 sm:px-6 py-3 sm:py-4 lg:px-12">
             {logo}
             <form className="hidden w-full max-w-[370px] items-center gap-3 rounded-md border border-[#e6ddd1] bg-[#faf7f1] px-4 md:flex" onSubmit={e => { e.preventDefault(); go('/shop'); }}>
               <Icon name="search" className="text-[#8c7865]" />
               <input aria-label="Search for cakes and treats" placeholder="Search for a little happiness..." value={query} onChange={e => { setQuery(e.target.value); if (e.target.value) go('/shop'); }} className="min-h-11 w-full bg-transparent text-sm outline-none" />
             </form>
-            <div className="flex items-center gap-1 sm:gap-3 md:gap-5">
+            <div className="flex shrink-0 items-center gap-1 sm:gap-3 md:gap-5">
               <span className="hidden items-center gap-1 text-xs lg:flex"><Icon name="pin" className="!h-4 !w-4" /> {business.cityState || 'Bejjanki, Telangana'}</span>
               <a
                 href="#/track-order"
                 aria-label={signedIn ? 'My Orders' : 'Track Orders'}
                 title={signedIn ? 'My Orders' : 'Track Orders'}
-                className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-[#d6c4b5] bg-[#faf6ef] px-2.5 sm:px-3 py-1 text-xs font-medium text-[#734738] hover:bg-[#f2e7d8] transition"
+                className="hidden sm:inline-flex min-h-10 sm:min-h-11 self-center items-center gap-1.5 rounded-full border border-[#d6c4b5] bg-[#faf6ef] px-3.5 sm:px-4 text-xs font-medium text-[#734738] hover:bg-[#f2e7d8] transition"
               >
                 <Icon name="truck" className="!h-3.5 !w-3.5 text-[#8b6244]" />
                 <span>{signedIn ? 'My Orders' : 'Track Orders'}</span>
                 {!signedIn && savedGuestOrders.length > 0 && (
-                  <span className="ml-0.5 rounded-full bg-[#8b5943] px-1.5 py-0.2 text-[10px] font-bold text-white">
+                  <span className="ml-0.5 rounded-full bg-[#8b5943] px-1.5 py-0.5 text-[10px] font-bold text-white">
                     {savedGuestOrders.length}
                   </span>
                 )}
               </a>
               <a href="#/account" aria-label="My account" className="flex min-h-10 min-w-10 sm:min-h-11 sm:min-w-11 items-center justify-center rounded-full hover:bg-stone-100"><Icon name="user" /></a>
-              <button onClick={() => { setCategory('Wishlist'); go('/shop'); }} aria-label={`Wishlist, ${wishlist.length} items`} className="hidden min-h-10 min-w-10 sm:min-h-11 sm:min-w-11 items-center justify-center sm:flex rounded-full hover:bg-stone-100"><Icon name="heart" /></button>
-              <a href="#/cart" aria-label={`Shopping bag, ${cart.reduce((s, p) => s + p.qty, 0)} items`} className="relative flex min-h-10 min-w-10 sm:min-h-11 sm:min-w-11 items-center justify-center rounded-full hover:bg-stone-100">
+              <button
+                onClick={() => { setCategory('Wishlist'); go('/shop'); }}
+                aria-label={`Wishlist, ${wishlist.length} items`}
+                className="relative hidden min-h-10 min-w-10 sm:min-h-11 sm:min-w-11 items-center justify-center sm:flex rounded-full hover:bg-stone-100"
+              >
+                <Icon name="heart" />
+                {wishlist.length > 0 && (
+                  <span className="absolute right-0 top-0 flex h-4 w-4 sm:h-5 sm:w-5 items-center justify-center rounded-full bg-[#8b5943] text-[10px] sm:text-xs text-white">
+                    {wishlist.length}
+                  </span>
+                )}
+              </button>
+              <a
+                href="#/cart"
+                aria-label={`Shopping bag, ${cart.reduce((s, p) => s + p.qty, 0)} items`}
+                className="relative flex min-h-10 min-w-10 sm:min-h-11 sm:min-w-11 items-center justify-center rounded-full hover:bg-stone-100"
+              >
                 <Icon name="bag" />
-                <span className="absolute right-0 top-0 flex h-4 w-4 sm:h-5 sm:w-5 items-center justify-center rounded-full bg-[#8b5943] text-[10px] sm:text-xs text-white">{cart.reduce((s, p) => s + p.qty, 0)}</span>
+                {cart.reduce((s, p) => s + p.qty, 0) > 0 && (
+                  <span className="absolute right-0 top-0 flex h-4 w-4 sm:h-5 sm:w-5 items-center justify-center rounded-full bg-[#8b5943] text-[10px] sm:text-xs text-white">
+                    {cart.reduce((s, p) => s + p.qty, 0)}
+                  </span>
+                )}
               </a>
               <button className="flex min-h-10 min-w-10 sm:min-h-11 sm:min-w-11 items-center justify-center rounded-full hover:bg-stone-100 md:hidden" aria-label="Toggle navigation menu" aria-expanded={mobileNav} onClick={() => setMobileNav(!mobileNav)}><Icon name="menu" /></button>
             </div>
           </div>
-          {mobileNav && <div className="border-t border-[#f1e9df] bg-[#fffdf9] px-4 py-4 md:hidden shadow-lg animate-in slide-in-from-top-2 duration-200">
+          {mobileNav && <div className="border-t border-[#f1e9df] bg-[#fffdf9] px-4 py-4 md:hidden shadow-lg animate-in slide-in-from-top-2 duration-200 max-h-[calc(100dvh-4.5rem)] overflow-y-auto">
             <form className="mb-4 flex items-center gap-2 rounded-md border border-[#e4d9ce] bg-[#faf7f1] px-3 py-1" onSubmit={e => { e.preventDefault(); setMobileNav(false); go('/shop'); }}>
               <Icon name="search" className="text-[#8c7865]" />
               <input className="min-h-10 w-full bg-transparent text-sm outline-none" placeholder="Search cakes, bakes, treats..." value={query} onChange={e => { setQuery(e.target.value); }} />
@@ -4259,7 +4803,7 @@ export default function App() {
                 const url = `/admin${i ? '/' + tab.toLowerCase().replace(/ & /g, '-').replace(/ /g, '-') : ''}`;
                 return (
                   <a key={tab} href={`#${url}`} onClick={() => setAdminMenuOpen(false)} className={`flex min-h-10 items-center gap-2 rounded-md px-3 text-xs sm:text-sm ${path === url ? 'bg-[#754936] text-white font-medium' : 'hover:bg-[#f6efe6]'}`}>
-                    <Icon name={['grid', 'bag', 'cake', 'menu', 'user', 'heart', 'grid', 'edit'][i]} className="!h-3.5 !w-3.5" />
+                    <Icon name={['grid', 'bag', 'cake', 'menu', 'image', 'user', 'heart', 'grid', 'edit'][i]} className="!h-3.5 !w-3.5" />
                     {tab}
                   </a>
                 );
@@ -4321,10 +4865,183 @@ export default function App() {
         </div>
       ) : (
         <main>
-          <section className="relative isolate min-h-[440px] sm:min-h-[470px] overflow-hidden bg-[#f1e9dc] lg:min-h-[520px]"><Photo src="/images/strawberry-hero.png" alt="Fresh strawberry cream cake on a ceramic stand in our sunlit bakery" className="absolute inset-0 -z-20 h-full w-full object-cover object-[65%_58%] md:object-[center_58%]" /><div className="absolute inset-0 -z-10 bg-gradient-to-r from-[#f4eee3] via-[#f4eee3]/90 to-transparent md:via-[#f4eee3]/40 md:to-transparent" /><div className="mx-auto max-w-[1360px] px-4 py-10 sm:px-6 sm:py-16 md:py-20 lg:px-14"><div className="max-w-[540px]"><p className="mb-3 sm:mb-5 flex items-center gap-2 sm:gap-3 text-[11px] sm:text-xs font-medium uppercase tracking-[.2em] sm:tracking-[.23em] text-[#865b43]"><span className="h-px w-5 sm:w-7 bg-[#ad8567]" /> Little moments. Sweeter memories.</p><h1 className="font-serif text-3xl xs:text-4xl sm:text-5xl md:text-[56px] lg:text-[68px] leading-[1.1] tracking-tight">Made with love.<br />Baked for <em className="font-normal text-[#a76556]">your</em><br /><em className="font-normal text-[#a76556]">happy moments.</em></h1><p className="mb-6 sm:mb-7 mt-4 sm:mt-6 max-w-[380px] text-xs sm:text-sm leading-6 sm:leading-7 text-[#685347]">Handcrafted cakes and delightful bakes, made fresh every day. Because every moment deserves a little sweetness.</p><button onClick={() => shop()} className={`${button} w-full xs:w-auto min-h-12 justify-center`}>Find your sweet treat <Icon name="arrow" className="ml-3 sm:ml-4 !h-4 !w-4" /></button><div className="mt-6 sm:mt-7 flex items-center gap-3"><div className="flex -space-x-2">{['photo-1534528741775-53994a69daeb', 'photo-1506794778202-cad84cf45f1d', 'photo-1517841905240-472988babdf9'].map((id, i) => <Photo key={id} src={`https://images.unsplash.com/${id}?w=80&h=80&fit=crop&crop=faces`} alt={`Happy customer ${i + 1}`} className="h-8 w-8 rounded-full border-2 border-[#fff8ed] object-cover" />)}</div><div className="text-xs"><span className="tracking-widest text-[#946a37]">★★★★★</span><p className="mt-0.5 sm:mt-1 text-[#685347] text-[11px] sm:text-xs">Loved by 2,000+ happy customers</p></div></div></div></div><div className="absolute bottom-4 sm:bottom-5 left-1/2 flex -translate-x-1/2 gap-2" aria-hidden="true"><span className="h-1.5 w-6 rounded-full bg-[#8c5b43]" /><span className="h-1.5 w-1.5 rounded-full bg-[#b4a28b]" /><span className="h-1.5 w-1.5 rounded-full bg-[#b4a28b]" /></div></section>
+          {/* Admin-Controlled Homepage Showcase Hero */}
+          {(() => {
+            const currentPromo = activeHeroSlides[activeSlideIndex] || DEFAULT_HERO_SLIDE;
+            const hasMultipleSlides = activeHeroSlides.length > 1;
+
+            const handlePrevSlide = (e: React.MouseEvent) => {
+              e.stopPropagation();
+              setActiveSlideIndex(curr => (curr === 0 ? activeHeroSlides.length - 1 : curr - 1));
+            };
+
+            const handleNextSlide = (e: React.MouseEvent) => {
+              e.stopPropagation();
+              setActiveSlideIndex(curr => (curr + 1) % activeHeroSlides.length);
+            };
+
+            const handleTouchStart = (e: React.TouchEvent) => {
+              touchStartXRef.current = e.touches[0].clientX;
+              touchEndXRef.current = null;
+            };
+
+            const handleTouchMove = (e: React.TouchEvent) => {
+              touchEndXRef.current = e.touches[0].clientX;
+            };
+
+            const handleTouchEnd = () => {
+              if (touchStartXRef.current === null || touchEndXRef.current === null) return;
+              const diffX = touchStartXRef.current - touchEndXRef.current;
+              const minSwipeDistance = 50; // pixels
+
+              if (diffX > minSwipeDistance && hasMultipleSlides) {
+                // Swiped left -> next slide
+                setActiveSlideIndex(curr => (curr + 1) % activeHeroSlides.length);
+              } else if (diffX < -minSwipeDistance && hasMultipleSlides) {
+                // Swiped right -> previous slide
+                setActiveSlideIndex(curr => (curr === 0 ? activeHeroSlides.length - 1 : curr - 1));
+              }
+              touchStartXRef.current = null;
+              touchEndXRef.current = null;
+            };
+
+            // Format multiline heading if present
+            const headingContent = currentPromo.heading.includes('\n') ? (
+              currentPromo.heading.split('\n').map((line, idx, arr) => (
+                <span key={idx}>
+                  {line}
+                  {idx < arr.length - 1 && <br />}
+                </span>
+              ))
+            ) : (
+              currentPromo.heading
+            );
+
+            return (
+              <section
+                className="relative isolate min-h-[440px] sm:min-h-[470px] overflow-hidden bg-[#f1e9dc] lg:min-h-[520px]"
+                onMouseEnter={() => setIsCarouselPaused(true)}
+                onMouseLeave={() => setIsCarouselPaused(false)}
+                onTouchStart={handleTouchStart}
+                onTouchMove={handleTouchMove}
+                onTouchEnd={handleTouchEnd}
+                aria-roledescription="carousel"
+                aria-label="Homepage Showcase Promotions"
+              >
+                {/* Background Showcase Photo */}
+                <Photo
+                  key={currentPromo.id}
+                  src={currentPromo.image_url || '/images/strawberry-hero.png'}
+                  alt={currentPromo.heading || 'Bakery showcase treat'}
+                  className="absolute inset-0 -z-20 h-full w-full object-cover object-[65%_58%] md:object-[center_58%] transition-opacity duration-700 ease-in-out"
+                />
+
+                {/* Warm Gradient Vignette for Readability */}
+                <div className="absolute inset-0 -z-10 bg-gradient-to-r from-[#f4eee3] via-[#f4eee3]/90 to-transparent md:via-[#f4eee3]/75 md:to-transparent" />
+
+                {/* Showcase Slide Content */}
+                <div className="mx-auto max-w-[1360px] px-4 py-10 sm:px-6 sm:py-16 md:py-20 lg:px-14">
+                  <div className="max-w-[540px]">
+                    {currentPromo.badge_text && (
+                      <p className="mb-3 sm:mb-5 flex items-center gap-2 sm:gap-3 text-[11px] sm:text-xs font-medium uppercase tracking-[.2em] sm:tracking-[.23em] text-[#865b43]">
+                        <span className="h-px w-5 sm:w-7 bg-[#ad8567]" /> {currentPromo.badge_text}
+                      </p>
+                    )}
+
+                    <h1 className="font-serif text-3xl xs:text-4xl sm:text-5xl md:text-[56px] lg:text-[68px] leading-[1.1] tracking-tight text-[#3b2a22]">
+                      {headingContent}
+                    </h1>
+
+                    {currentPromo.description && (
+                      <p className="mb-6 sm:mb-7 mt-4 sm:mt-6 max-w-[380px] text-xs sm:text-sm leading-6 sm:leading-7 text-[#685347]">
+                        {currentPromo.description}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        onClick={() => handleShowcaseCtaClick(currentPromo)}
+                        className={`${button} w-full xs:w-auto min-h-12 justify-center shadow-xs hover:shadow-md transition`}
+                      >
+                        {currentPromo.button_label || 'Find your sweet treat'}{' '}
+                        <Icon name="arrow" className="ml-3 sm:ml-4 !h-4 !w-4" />
+                      </button>
+                    </div>
+
+                    {/* Social proof strip */}
+                    <div className="mt-6 sm:mt-7 flex items-center gap-3">
+                      <div className="flex -space-x-2">
+                        {['photo-1534528741775-53994a69daeb', 'photo-1506794778202-cad84cf45f1d', 'photo-1517841905240-472988babdf9'].map((id, i) => (
+                          <Photo
+                            key={id}
+                            src={`https://images.unsplash.com/${id}?w=80&h=80&fit=crop&crop=faces`}
+                            alt={`Happy customer ${i + 1}`}
+                            className="h-8 w-8 rounded-full border-2 border-[#fff8ed] object-cover"
+                          />
+                        ))}
+                      </div>
+                      <div className="text-xs">
+                        <span className="tracking-widest text-[#946a37]">★★★★★</span>
+                        <p className="mt-0.5 sm:mt-1 text-[#685347] text-[11px] sm:text-xs">
+                          Loved by 2,000+ happy customers
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Multiple Slides: Interactive Carousel Controls (Previous / Next) */}
+                {hasMultipleSlides && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handlePrevSlide}
+                      aria-label="Previous showcase slide"
+                      className="absolute left-3 sm:left-5 top-1/2 -translate-y-1/2 flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-full bg-[#fffcf8]/85 text-[#734738] shadow-sm backdrop-blur-xs border border-[#e4d8cc] hover:bg-white hover:scale-105 active:scale-95 transition focus:outline-none focus:ring-2 focus:ring-[#8c5b43]"
+                    >
+                      <Icon name="chevron-left" className="!h-5 !w-5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleNextSlide}
+                      aria-label="Next showcase slide"
+                      className="absolute right-3 sm:right-5 top-1/2 -translate-y-1/2 flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-full bg-[#fffcf8]/85 text-[#734738] shadow-sm backdrop-blur-xs border border-[#e4d8cc] hover:bg-white hover:scale-105 active:scale-95 transition focus:outline-none focus:ring-2 focus:ring-[#8c5b43]"
+                    >
+                      <Icon name="chevron-right" className="!h-5 !w-5" />
+                    </button>
+                  </>
+                )}
+
+                {/* Clickable Slide Indicators (Only when multiple active slides exist) */}
+                {hasMultipleSlides && (
+                  <div
+                    className="absolute bottom-4 sm:bottom-5 left-1/2 flex -translate-x-1/2 items-center gap-2 z-10 bg-[#fffcf8]/60 backdrop-blur-xs px-3 py-1.5 rounded-full border border-[#e2d5c8]/60 shadow-xs"
+                    role="tablist"
+                    aria-label="Showcase slide indicators"
+                  >
+                    {activeHeroSlides.map((slide, idx) => (
+                      <button
+                        key={slide.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={idx === activeSlideIndex}
+                        aria-label={`Go to showcase slide ${idx + 1} of ${activeHeroSlides.length}`}
+                        onClick={() => setActiveSlideIndex(idx)}
+                        className={`transition-all duration-300 rounded-full ${
+                          idx === activeSlideIndex
+                            ? 'h-2 w-7 bg-[#8c5b43] shadow-xs'
+                            : 'h-2 w-2 bg-[#b4a28b]/70 hover:bg-[#8c5b43]/70'
+                        }`}
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
+            );
+          })()}
           <div className="border-y border-[#e7dfd3] bg-[#faf6ef]"><div className="mx-auto grid max-w-[1280px] grid-cols-1 xs:grid-cols-2 md:grid-cols-4 gap-3 sm:gap-5 px-4 sm:px-6 py-4 sm:py-5">{[['cake', 'Baked fresh, every day', 'No shortcuts. Just real ingredients.'], ['leaf', 'Made with the good stuff', 'Quality you can taste in every bite.'], ['truck', 'Happiness, delivered', 'Carefully packed. Right on time.'], ['heart', 'A little love in every bite', 'Handcrafted for your special moments.']].map(([icon, title, sub]) => <div key={title} className="flex items-center justify-start xs:justify-center gap-3 p-1"><Icon name={icon} className="!h-6 !w-6 sm:!h-7 sm:!w-7 shrink-0 text-[#8e7651]" /><div className="min-w-0"><p className="text-xs sm:text-sm font-semibold truncate">{title}</p><p className="mt-0.5 hidden text-xs text-[#796a5b] lg:block">{sub}</p></div></div>)}</div></div>
           <section className="mx-auto max-w-[1360px] px-4 sm:px-6 py-10 sm:py-14 lg:px-12"><div className="text-center"><p className="mb-2 text-[10px] sm:text-xs font-semibold uppercase tracking-[.2em] text-[#9b6255]">There’s something for every craving</p><h2 className="font-serif text-2xl xs:text-3xl sm:text-4xl">What are you celebrating?</h2><p className="mt-2 sm:mt-3 text-xs sm:text-sm text-[#79695c]">Big occasions or just-because days. Find your perfect treat.</p></div><div className="mt-7 sm:mt-9 grid grid-cols-2 xs:grid-cols-3 md:grid-cols-6 gap-3 sm:gap-5 md:gap-8">{categoriesList.slice(0, 6).map((c, i) => <button key={c} onClick={() => shop(c)} className="group text-center min-w-0"><div className="mx-auto aspect-square w-full max-w-[110px] xs:max-w-[130px] sm:max-w-[148px] overflow-hidden rounded-full bg-[#f2e5dd] p-1.5 ring-1 ring-[#e7dace] ring-offset-2 sm:ring-offset-4 ring-offset-[#fffdf9]"><Photo src={products[[0, 3, 1, 4, 6, 5][i % 6]]?.image || initialProducts[i % initialProducts.length]?.image} alt={c} className="h-full w-full rounded-full object-cover transition duration-500 group-hover:scale-110" /></div><p className="mt-3 sm:mt-5 text-xs sm:text-sm font-medium truncate">{c}</p></button>)}</div></section>
-          <section className="mx-auto max-w-[1360px] px-4 sm:px-6 pb-10 sm:pb-14 pt-2 lg:px-12"><div className="mb-5 sm:mb-7 flex flex-col xs:flex-row xs:items-end justify-between gap-3"><div><p className="mb-1.5 sm:mb-2 text-[10px] sm:text-xs font-semibold uppercase tracking-[.2em] text-[#9b6255]">The ones everyone loves</p><h2 className="font-serif text-2xl xs:text-3xl sm:text-4xl">Baked to be bestsellers</h2><p className="mt-1.5 sm:mt-3 text-xs sm:text-sm text-[#79695c]">Tried, tasted, and loved. Your next favourite is right here.</p></div><button onClick={() => shop()} className="flex min-h-11 shrink-0 items-center gap-2 text-xs sm:text-sm underline decoration-[#b9a18d] underline-offset-4">View all treats <Icon name="arrow" className="!h-4 !w-4" /></button></div><div className="grid grid-cols-1 xs:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 lg:gap-6">{products.filter(p => p.bestseller).slice(0, 4).map(p => <ProductCard key={p.id} product={p} isWished={wishlist.includes(p.id)} onOpen={openProduct} onToggleWishlist={toggleWishlist} onAddToCart={addToCart} />)}</div></section>
+          <section className="mx-auto max-w-[1360px] px-4 sm:px-6 pb-10 sm:pb-14 pt-2 lg:px-12"><div className="mb-5 sm:mb-7 flex flex-col xs:flex-row xs:items-end justify-between gap-3"><div><p className="mb-1.5 sm:mb-2 text-[10px] sm:text-xs font-semibold uppercase tracking-[.2em] text-[#9b6255]">The ones everyone loves</p><h2 className="font-serif text-2xl xs:text-3xl sm:text-4xl">Baked to be bestsellers</h2><p className="mt-1.5 sm:mt-3 text-xs sm:text-sm text-[#79695c]">Tried, tasted, and loved. Your next favourite is right here.</p></div><button onClick={() => shop()} className="flex min-h-11 shrink-0 items-center gap-2 text-sm sm:text-base underline decoration-[#b9a18d] underline-offset-4">View all treats <Icon name="arrow" className="!h-4 !w-4" /></button></div><div className="grid grid-cols-1 xs:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 lg:gap-6">{products.filter(p => p.bestseller).slice(0, 4).map(p => <ProductCard key={p.id} product={p} isWished={wishlist.includes(p.id)} onOpen={openProduct} onToggleWishlist={toggleWishlist} onAddToCart={addToCart} />)}</div></section>
           <section className="mx-auto grid max-w-[1360px] gap-4 sm:gap-6 px-4 sm:px-6 pb-10 sm:pb-14 md:grid-cols-2 lg:px-12">{[['Little treats. Big smiles.', 'A box full of happiness, just for you.', 'Cupcakes', products[4]?.image || initialProducts[4].image], ['For your forever kind of love.', 'Celebrate your beautiful story with a beautiful cake.', 'Anniversary Cakes', products[3]?.image || initialProducts[3].image]].map(([title, sub, cat, image], i) => <div key={title} className={`flex flex-col-reverse xs:flex-row min-h-[200px] sm:min-h-[230px] items-stretch xs:items-center overflow-hidden rounded-xl ${i ? 'bg-[#f4e5de]' : 'bg-[#edf0e5]'}`}><div className="z-10 w-full xs:w-3/5 p-5 sm:p-7"><p className="mb-2 sm:mb-3 text-[10px] sm:text-xs uppercase tracking-widest">{i ? 'Made for your moments' : 'Happiness in a little box'}</p><h3 className="font-serif text-xl sm:text-2xl md:text-3xl leading-tight">{title}</h3><p className="mb-3 sm:mb-4 mt-2 sm:mt-3 text-xs sm:text-sm text-[#6d5c50]">{sub}</p><button className="min-h-11 text-xs sm:text-sm font-semibold underline underline-offset-4" onClick={() => shop(cat)}>Explore collection →</button></div><div className="w-full xs:w-2/5 h-44 xs:h-full xs:min-h-[230px] shrink-0"><Photo src={image} alt={cat} className="h-full w-full object-cover" /></div></div>)}</section>
           <section className="bg-[#f8f3ec] px-4 sm:px-6 py-10 sm:py-14"><div className="mx-auto max-w-[1264px]"><div className="text-center"><p className="text-[10px] sm:text-xs font-semibold uppercase tracking-[.2em] text-[#9b6255]">Notes that make our day</p><h2 className="mt-1.5 sm:mt-2 font-serif text-2xl xs:text-3xl sm:text-4xl">Sweet words, sweeter memories.</h2></div><div className="mt-7 sm:mt-9 grid gap-4 sm:gap-5 md:grid-cols-3">{[['Ananya S.', 'The strawberry cake was an absolute dream. Not too sweet, so fresh, and honestly the highlight of my birthday!'], ['Rahul M.', 'Ordered for our anniversary and every little detail was perfect. You can really taste the love that goes into it.'], ['Priya K.', 'Our go-to for every celebration now. The Belgian chocolate cake never lasts more than a minute!']].map(([name, text]) => <div key={name} className="rounded-xl border border-[#eadfd4] bg-[#fffdf9] p-5 sm:p-7"><p className="tracking-widest text-[#8f6334] text-xs sm:text-sm">★★★★★</p><p className="my-3 sm:my-5 text-xs sm:text-sm leading-6 sm:leading-7 text-[#6c574b]">“{text}”</p><p className="text-xs sm:text-sm font-semibold">{name} <span className="ml-2 text-[10px] sm:text-xs font-normal text-[#726a56]">Verified customer</span></p></div>)}</div></div></section>
           <section className="mx-auto flex max-w-[1264px] flex-col items-start md:items-center justify-between gap-6 px-4 sm:px-6 py-10 sm:py-14 md:flex-row"><div><p className="text-[10px] sm:text-xs font-semibold uppercase tracking-[.2em] text-[#9b6255]">From our oven to your inbox</p><h2 className="mt-1.5 sm:mt-2 font-serif text-2xl sm:text-3xl">A little sweetness. Delivered.</h2><p className="mt-2 sm:mt-3 text-xs sm:text-sm text-[#79695c]">New bakes, special treats, and a little inspiration.</p></div><form className="flex flex-col xs:flex-row w-full max-w-md gap-2" onSubmit={e => { e.preventDefault(); notify('You’re on the list! Subscription saved in this browser.'); try { localStorage.setItem('crumb-newsletter', String(new FormData(e.currentTarget).get('newsletter'))); } catch { /* optional */ } e.currentTarget.reset(); }}><input required name="newsletter" type="email" aria-label="Email for newsletter" placeholder="Your email address" className={field} /><button className={`${button} shrink-0 justify-center`}>Subscribe</button></form></section>
@@ -4406,7 +5123,7 @@ export default function App() {
       <label className="block text-center text-xs font-semibold uppercase tracking-wider text-[#9b6255] mb-4">
         Enter 8-digit verification code
       </label>
-      <div className="flex justify-center items-center gap-1 xs:gap-1.5 sm:gap-2.5 max-w-full overflow-x-auto py-1">
+      <div className="flex justify-center items-center gap-1 xs:gap-1.5 sm:gap-2 max-w-full overflow-x-auto py-1">
         {otpDigits.map((digit, idx) => (
           <input
             key={idx}
@@ -4424,7 +5141,7 @@ export default function App() {
             className={`h-11 w-8 xs:h-12 xs:w-9 sm:h-14 sm:w-11 text-center text-lg xs:text-xl sm:text-2xl font-serif font-bold rounded-lg border transition outline-none p-0 ${
               digit ? 'border-[#734738] bg-[#fffcf7] text-[#432e26]' : 'border-[#d6c3ae] bg-white text-[#432e26]'
             } focus:border-[#734738] focus:ring-2 focus:ring-[#734738]/20 disabled:opacity-50`}
-            aria-label={`Digit ${idx + 1} of verification code`}
+            aria-label={`Digit ${idx + 1} of 8-digit verification code`}
           />
         ))}
       </div>
@@ -4597,7 +5314,7 @@ export default function App() {
       </div>
     ) : null}
   </div>
-)}<Field label={signedIn && customerAddresses.length > 0 && selectedCheckoutAddressId && selectedCheckoutAddressId !== 'manual' ? "Delivery address details (from selected address)" : "Delivery address, including postcode"}><textarea required minLength={12} name="address" value={checkoutDraft.address} onChange={e => { const addr = e.target.value; const match = addr.match(/\b([1-9][0-9]{5})\b/); updateCheckoutDraft({ address: addr, pinCode: match ? match[1] : checkoutDraft.pinCode }); }} className={field} rows={3} autoComplete="street-address" placeholder="House/Flat, Street, Area, City, PIN Code (e.g. 505528)" disabled={isPlacingOrder || isSendingOtp} /></Field><div className="grid gap-3 sm:gap-4 md:grid-cols-2"><Field label="Delivery date"><input required type="date" name="date" min={new Date().toLocaleDateString('en-CA')} value={checkoutDraft.date || cart.find(p => p.date)?.date || ''} onChange={e => updateCheckoutDraft({ date: e.target.value })} className={field} disabled={isPlacingOrder || isSendingOtp} /></Field><Field label="Preferred delivery time"><select name="time" value={checkoutDraft.timeSlot || (business.deliveryTimeSlots && business.deliveryTimeSlots.length > 0 ? business.deliveryTimeSlots[0] : '10 AM – 1 PM')} onChange={e => updateCheckoutDraft({ timeSlot: e.target.value })} className={field} disabled={isPlacingOrder || isSendingOtp}>{(business.deliveryTimeSlots && business.deliveryTimeSlots.length > 0 ? business.deliveryTimeSlots : ['10 AM – 1 PM', '1 PM – 4 PM', '4 PM – 7 PM', '7 PM – 10 PM']).map(s => <option key={s} value={s}>{s}</option>)}</select></Field></div><Field label="Special instructions (optional)"><textarea name="instructions" value={checkoutDraft.instructions} onChange={e => updateCheckoutDraft({ instructions: e.target.value })} className={field} rows={2} placeholder="Anything we should know?" disabled={isPlacingOrder || isSendingOtp} /></Field><fieldset className="space-y-2.5 sm:space-y-3"><legend className="mb-2 sm:mb-3 font-serif text-xl sm:text-2xl">Payment method</legend>{['Cash on delivery', 'Online payment (UPI, Cards, NetBanking via Cashfree)'].map((m) => <label key={m} className="flex min-h-11 items-center gap-3 rounded-md border border-[#e7ddd2] px-3 sm:px-4 text-xs sm:text-sm cursor-pointer hover:bg-[#fbf7f2]"><input type="radio" name="payment" value={m} checked={(checkoutDraft.paymentMethod || 'Cash on delivery') === m} onChange={() => updateCheckoutDraft({ paymentMethod: m })} disabled={isPlacingOrder || isSendingOtp} className="accent-[#734738]" /><span>{m}</span>{m.includes('Cashfree') && <span className="ml-auto text-[10px] text-[#734738] font-medium bg-[#f2e7db] px-2 py-0.5 rounded">Secure Checkout</span>}</label>)}</fieldset><p className="text-xs leading-5 text-[#79695c]">Real order placed securely with Sri Laxmi Narasimha Bakery. Pay via Cash on Delivery when your treats arrive, or complete payment online instantly via Cashfree.</p></form>}</div><aside className="rounded-xl border border-[#e7ddd2] bg-[#faf6ef] p-4 sm:p-6"><h2 className="mb-4 sm:mb-5 font-serif text-xl sm:text-2xl">Your sweet summary</h2>{path === '/checkout' && cart.map(p => <p key={p.key} className="mb-2.5 sm:mb-3 flex justify-between gap-3 text-xs sm:text-sm"><span>{p.qty} × {p.name} <span className="text-[11px] sm:text-xs text-[#76685d]">({p.weight})</span></span><span className="shrink-0 font-medium">{money(p.qty * p.unitPrice)}</span></p>)}<div className="space-y-3 sm:space-y-4 border-b border-[#e5d9cd] pb-4 sm:pb-5 text-xs sm:text-sm"><p className="flex justify-between"><span>Subtotal</span><span>{money(subtotal)}</span></p><p className="flex justify-between"><span>Delivery</span><span>{delivery ? money(delivery) : 'On us'}</span></p>{discount && isCouponValid && <div className="flex items-center justify-between text-green-800"><span>SWEET10 · 10% off</span><div className="flex items-center gap-2"><span>−{money(savings)}</span><button type="button" onClick={() => { setDiscount(false); notify('Coupon removed'); }} className="text-xs text-red-700 underline hover:text-red-900" aria-label="Remove coupon">Remove</button></div></div>}{discount && !offerActive && <p className="text-xs text-amber-800 bg-amber-50 rounded p-2 border border-amber-200">The SWEET10 promotion is currently paused by the bakery.</p>}</div><form className="my-4 sm:my-5 flex flex-wrap xs:flex-nowrap gap-2" onSubmit={e => { e.preventDefault(); if (!subtotal) { notify('Add items to your bag before applying a coupon.'); return; } if (coupon.trim().toUpperCase() === 'SWEET10') { if (!offerActive) { notify('SWEET10 is currently paused and cannot be applied.'); setDiscount(false); return; } setDiscount(true); notify('A sweet 10% off applied!'); } else { setDiscount(false); notify('That coupon is not available. Try SWEET10.'); } }}><input className={`${field} flex-1 min-w-[120px]`} value={coupon} onChange={e => setCoupon(e.target.value)} aria-label="Coupon code" placeholder="Coupon code..." disabled={isPlacingOrder || isSendingOtp} /><button className="min-h-11 px-3 text-xs sm:text-sm font-semibold shrink-0 bg-[#e6dacb] rounded-md hover:bg-[#d8c8b6]" disabled={isPlacingOrder || isSendingOtp}>Apply</button>{(discount || coupon) && <button type="button" onClick={() => { setDiscount(false); setCoupon(''); notify('Coupon cleared'); }} className="min-h-11 px-2 text-xs text-[#79695c] hover:underline shrink-0" disabled={isPlacingOrder || isSendingOtp}>Clear</button>}</form><p className="mb-5 sm:mb-6 flex justify-between text-base sm:text-lg font-semibold"><span>Total</span><span>{money(total)}</span></p>{path === '/cart' ? <button disabled={!cart.length || hasUnavailableItems} className={`${button} w-full min-h-12 justify-center text-sm sm:text-base disabled:opacity-50 disabled:cursor-not-allowed`} onClick={() => go('/checkout')}>{hasUnavailableItems ? 'Remove sold out items to checkout' : <>Proceed to checkout <Icon name="arrow" /></>}</button> : checkoutStep === 'otp' ? <button type="button" onClick={handleVerifyOtpAndContinue} disabled={otpDigits.join('').length < 8 || isVerifyingOtp || isSendingOtp} className={`${button} w-full min-h-12 justify-center text-sm sm:text-base disabled:opacity-50 disabled:cursor-not-allowed`}>{isVerifyingOtp ? <span className="flex items-center gap-2"><span className="inline-block animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />Verifying code...</span> : 'Verify & Continue'}</button> : <button form="checkout" disabled={!cart.length || hasUnavailableItems || isPlacingOrder || isSendingOtp || (signedIn && addressesLoading)} className={`${button} w-full min-h-12 justify-center text-sm sm:text-base disabled:opacity-50 disabled:cursor-not-allowed`}>{isPlacingOrder ? 'Placing your order with bakery...' : isSendingOtp ? 'Sending verification code...' : (signedIn && addressesLoading) ? 'Loading saved addresses...' : hasUnavailableItems ? 'Cannot order sold out items' : `Place order · ${money(total)}`}</button>}<p className="mt-3 sm:mt-4 text-center text-[11px] sm:text-xs text-[#79695c]">Made fresh. Packed with care. Always.</p></aside></div></main>}
+)}<Field label={signedIn && customerAddresses.length > 0 && selectedCheckoutAddressId && selectedCheckoutAddressId !== 'manual' ? "Delivery address details (from selected address)" : "Delivery address, including postcode"}><textarea required minLength={12} name="address" value={checkoutDraft.address} onChange={e => { const addr = e.target.value; const match = addr.match(/\b([1-9][0-9]{5})\b/); updateCheckoutDraft({ address: addr, pinCode: match ? match[1] : checkoutDraft.pinCode }); }} className={field} rows={3} autoComplete="street-address" placeholder="House/Flat, Street, Area, City, PIN Code (e.g. 505528)" disabled={isPlacingOrder || isSendingOtp} /></Field><div className="grid gap-3 sm:gap-4 md:grid-cols-2"><Field label="Delivery date"><input required type="date" name="date" min={new Date().toLocaleDateString('en-CA')} value={checkoutDraft.date || cart.find(p => p.date)?.date || ''} onChange={e => updateCheckoutDraft({ date: e.target.value })} className={field} disabled={isPlacingOrder || isSendingOtp} /></Field><Field label="Preferred delivery time"><select name="time" value={checkoutDraft.timeSlot || (business.deliveryTimeSlots && business.deliveryTimeSlots.length > 0 ? business.deliveryTimeSlots[0] : '10 AM – 1 PM')} onChange={e => updateCheckoutDraft({ timeSlot: e.target.value })} className={field} disabled={isPlacingOrder || isSendingOtp}>{(business.deliveryTimeSlots && business.deliveryTimeSlots.length > 0 ? business.deliveryTimeSlots : ['10 AM – 1 PM', '1 PM – 4 PM', '4 PM – 7 PM', '7 PM – 10 PM']).map(s => <option key={s} value={s}>{s}</option>)}</select></Field></div><Field label="Special instructions (optional)"><textarea name="instructions" value={checkoutDraft.instructions} onChange={e => updateCheckoutDraft({ instructions: e.target.value })} className={field} rows={2} placeholder="Anything we should know?" disabled={isPlacingOrder || isSendingOtp} /></Field><fieldset className="space-y-2.5 sm:space-y-3"><legend className="mb-2 sm:mb-3 font-serif text-xl sm:text-2xl">Payment method</legend>{['Cash on delivery', ...(business?.isOnlinePaymentEnabled ? ['Online payment (UPI, Cards, NetBanking via Cashfree)'] : [])].map((m) => <label key={m} className="flex min-h-11 items-center gap-3 rounded-md border border-[#e7ddd2] px-3 sm:px-4 text-xs sm:text-sm cursor-pointer hover:bg-[#fbf7f2]"><input type="radio" name="payment" value={m} checked={(checkoutDraft.paymentMethod || 'Cash on delivery') === m} onChange={() => updateCheckoutDraft({ paymentMethod: m })} disabled={isPlacingOrder || isSendingOtp} className="accent-[#734738]" /><span>{m}</span>{m.includes('Cashfree') && <span className="ml-auto text-[10px] text-[#734738] font-medium bg-[#f2e7db] px-2 py-0.5 rounded">Secure Checkout</span>}</label>)}</fieldset><p className="text-xs leading-5 text-[#79695c]">{business?.isOnlinePaymentEnabled ? 'Real order placed securely with Sri Laxmi Narasimha Bakery. Pay via Cash on Delivery when your treats arrive, or complete payment online instantly via Cashfree.' : 'Real order placed securely with Sri Laxmi Narasimha Bakery. Pay via Cash on Delivery when your handcrafted treats arrive.'}</p></form>}</div><aside className="rounded-xl border border-[#e7ddd2] bg-[#faf6ef] p-4 sm:p-6"><h2 className="mb-4 sm:mb-5 font-serif text-xl sm:text-2xl">Your sweet summary</h2>{path === '/checkout' && cart.map(p => <p key={p.key} className="mb-2.5 sm:mb-3 flex justify-between gap-3 text-xs sm:text-sm"><span>{p.qty} × {p.name} <span className="text-[11px] sm:text-xs text-[#76685d]">({p.weight})</span></span><span className="shrink-0 font-medium">{money(p.qty * p.unitPrice)}</span></p>)}<div className="space-y-3 sm:space-y-4 border-b border-[#e5d9cd] pb-4 sm:pb-5 text-xs sm:text-sm"><p className="flex justify-between"><span>Subtotal</span><span>{money(subtotal)}</span></p><p className="flex justify-between"><span>Delivery</span><span>{delivery ? money(delivery) : 'On us'}</span></p>{discount && isCouponValid && <div className="flex items-center justify-between text-green-800"><span>SWEET10 · 10% off</span><div className="flex items-center gap-2"><span>−{money(savings)}</span><button type="button" onClick={() => { setDiscount(false); notify('Coupon removed'); }} className="text-xs text-red-700 underline hover:text-red-900" aria-label="Remove coupon">Remove</button></div></div>}{discount && !offerActive && <p className="text-xs text-amber-800 bg-amber-50 rounded p-2 border border-amber-200">The SWEET10 promotion is currently paused by the bakery.</p>}</div><form className="my-4 sm:my-5 flex flex-wrap xs:flex-nowrap gap-2" onSubmit={e => { e.preventDefault(); if (!subtotal) { notify('Add items to your bag before applying a coupon.'); return; } if (coupon.trim().toUpperCase() === 'SWEET10') { if (!offerActive) { notify('SWEET10 is currently paused and cannot be applied.'); setDiscount(false); return; } setDiscount(true); notify('A sweet 10% off applied!'); } else { setDiscount(false); notify('That coupon is not available. Try SWEET10.'); } }}><input className={`${field} flex-1 min-w-[120px]`} value={coupon} onChange={e => setCoupon(e.target.value)} aria-label="Coupon code" placeholder="Coupon code..." disabled={isPlacingOrder || isSendingOtp} /><button className="min-h-11 px-3 text-xs sm:text-sm font-semibold shrink-0 bg-[#e6dacb] rounded-md hover:bg-[#d8c8b6]" disabled={isPlacingOrder || isSendingOtp}>Apply</button>{(discount || coupon) && <button type="button" onClick={() => { setDiscount(false); setCoupon(''); notify('Coupon cleared'); }} className="min-h-11 px-2 text-xs text-[#79695c] hover:underline shrink-0" disabled={isPlacingOrder || isSendingOtp}>Clear</button>}</form><p className="mb-5 sm:mb-6 flex justify-between text-base sm:text-lg font-semibold"><span>Total</span><span>{money(total)}</span></p>{path === '/cart' ? <button disabled={!cart.length || hasUnavailableItems} className={`${button} w-full min-h-12 justify-center text-sm sm:text-base disabled:opacity-50 disabled:cursor-not-allowed`} onClick={() => go('/checkout')}>{hasUnavailableItems ? 'Remove sold out items to checkout' : <>Proceed to checkout <Icon name="arrow" /></>}</button> : checkoutStep === 'otp' ? <button type="button" onClick={handleVerifyOtpAndContinue} disabled={otpDigits.join('').length < 8 || isVerifyingOtp || isSendingOtp} className={`${button} w-full min-h-12 justify-center text-sm sm:text-base disabled:opacity-50 disabled:cursor-not-allowed`}>{isVerifyingOtp ? <span className="flex items-center gap-2"><span className="inline-block animate-spin rounded-full h-4 w-4 border-2 border-white border-t-transparent" />Verifying code...</span> : 'Verify & Continue'}</button> : <button form="checkout" disabled={!cart.length || hasUnavailableItems || isPlacingOrder || isSendingOtp || (signedIn && addressesLoading)} className={`${button} w-full min-h-12 justify-center text-sm sm:text-base disabled:opacity-50 disabled:cursor-not-allowed`}>{isPlacingOrder ? 'Placing your order with bakery...' : isSendingOtp ? 'Sending verification code...' : (signedIn && addressesLoading) ? 'Loading saved addresses...' : hasUnavailableItems ? 'Cannot order sold out items' : `Place order · ${money(total)}`}</button>}<p className="mt-3 sm:mt-4 text-center text-[11px] sm:text-xs text-[#79695c]">Made fresh. Packed with care. Always.</p></aside></div></main>}
 
     {path === '/order-success' && (
       <main className="mx-auto max-w-[800px] px-3 sm:px-6 py-8 sm:py-14">
@@ -4699,7 +5416,7 @@ export default function App() {
                 Track this order →
               </button>
               <button
-                className="min-h-11 rounded-md border border-[#b9a08e] px-5 text-xs sm:text-sm font-medium text-[#734738] hover:bg-[#faf6ef] transition justify-center"
+                className="min-h-11 rounded-lg border border-[#b9a08e] px-5 text-xs sm:text-sm font-medium text-[#734738] hover:bg-[#faf6ef] transition justify-center"
                 onClick={() => {
                   try {
                     sessionStorage.removeItem('slnb_latest_confirmed_order_v1');
@@ -4714,14 +5431,14 @@ export default function App() {
               </button>
               {signedIn ? (
                 <button
-                  className="min-h-11 rounded-md border border-[#b9a08e] px-5 text-xs sm:text-sm font-medium text-[#734738] hover:bg-[#faf6ef] transition justify-center"
+                  className="min-h-11 rounded-lg border border-[#b9a08e] px-5 text-xs sm:text-sm font-medium text-[#734738] hover:bg-[#faf6ef] transition justify-center"
                   onClick={() => go('/account/orders')}
                 >
                   View My Orders
                 </button>
               ) : (
                 <button
-                  className="min-h-11 rounded-md border border-[#b9a08e] px-5 text-xs sm:text-sm font-medium text-[#734738] hover:bg-[#faf6ef] transition justify-center"
+                  className="min-h-11 rounded-lg border border-[#b9a08e] px-5 text-xs sm:text-sm font-medium text-[#734738] hover:bg-[#faf6ef] transition justify-center"
                   onClick={() => go('/track-order')}
                 >
                   View Saved Orders ({savedGuestOrders.length || 1})
@@ -5548,7 +6265,7 @@ export default function App() {
                 const url = `/admin${i ? '/' + tab.toLowerCase().replace(/ & /g, '-').replace(/ /g, '-') : ''}`;
                 return (
                   <a key={tab} href={`#${url}`} className={`flex min-h-10 sm:min-h-11 shrink-0 whitespace-nowrap items-center gap-2.5 rounded-md px-3 text-xs sm:text-sm ${path === url ? 'bg-[#754936] text-white font-medium' : 'hover:bg-[#eee2d7]'}`}>
-                    <Icon name={['grid', 'bag', 'cake', 'menu', 'user', 'heart', 'grid', 'edit'][i]} className="!h-4 !w-4 shrink-0" />
+                    <Icon name={['grid', 'bag', 'cake', 'menu', 'image', 'user', 'heart', 'grid', 'edit'][i]} className="!h-4 !w-4 shrink-0" />
                     {tab}
                     {tab === 'Orders' && pending.length > 0 && <span className="ml-1.5 rounded-full bg-[#e8d2bd] px-2 text-[10px] sm:text-xs text-[#4f3525] font-semibold">{pending.length}</span>}
                   </a>
@@ -5564,7 +6281,162 @@ export default function App() {
           </aside>
           <main className="min-w-0 flex-1 px-3 py-6 sm:px-6 sm:py-8 lg:p-10">
             {newCount > 0 && <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#ddc8a6] bg-[#fcf2dc] p-3 sm:p-4"><span className="flex items-center gap-2 sm:gap-3 text-xs sm:text-sm"><Icon name="bell" className="shrink-0" />{newCount} new {newCount === 1 ? 'order needs' : 'orders need'} a little love.</span><button className="min-h-10 text-xs sm:text-sm font-semibold underline" onClick={() => { setSeen(Date.now()); go('/admin/orders'); }}>Review incoming orders →</button></div>}
-            {path === '/admin' && <>{heading('A fresh start', 'Good things are baking.', 'Here’s a little look at your bakery today.')}<div className="mb-6 sm:mb-8 grid grid-cols-1 xs:grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">{[['Today’s revenue', money(adminOrders.filter(o => o.status !== -1 && new Date(o.createdAt).toDateString() === new Date().toDateString()).reduce((s, o) => s + o.total, 0))], ['Total orders', adminOrders.length], ['Pending orders', pending.length], ['Completed orders', adminOrders.filter(o => o.status === 5).length]].map(([label, n]) => <div key={label} className="rounded-xl border border-[#e6dace] bg-white p-4 sm:p-5"><p className="text-xs sm:text-sm text-[#79695c]">{label}</p><p className="mt-2 sm:mt-3 font-serif text-2xl sm:text-3xl">{n}</p></div>)}</div><div className="mb-6 sm:mb-8 grid gap-4 sm:gap-6 xl:grid-cols-[1.5fr_1fr]"><div className="rounded-xl border border-[#e6dace] p-4 sm:p-6 bg-white overflow-hidden"><h2 className="font-serif text-xl sm:text-2xl">A week of sweetness</h2><p className="mt-1 sm:mt-2 text-xs sm:text-sm text-[#79695c]">Order value over the last seven days</p><SalesChart orders={adminOrders} range="Weekly" /></div><div className="rounded-xl bg-[#f5ecdf] p-4 sm:p-6"><h2 className="font-serif text-xl sm:text-2xl">Customer love</h2><p className="my-2 sm:my-3 font-serif text-4xl sm:text-5xl">{new Set(adminOrders.map(o => o.email)).size}</p><p className="mb-5 sm:mb-6 text-xs sm:text-sm text-[#79695c]">Unique customers across all orders</p><h3 className="mb-3 sm:mb-4 text-sm font-medium">Bestselling bakes</h3>{products.map(p => ({ p, count: adminOrders.filter(o => o.status !== -1).flatMap(o => o.items).filter(i => i.id === p.id).reduce((s, i) => s + i.qty, 0) })).sort((a, b) => b.count - a.count).slice(0, 3).map(({ p, count }) => <div className="mb-3 flex items-center justify-between gap-3 text-xs sm:text-sm" key={p.id}><span className="truncate">{p.name}</span><span className="shrink-0 text-[#79695c]">{count} sold</span></div>)}</div></div><div className="mb-4 sm:mb-5 flex items-center justify-between"><h2 className="font-serif text-xl sm:text-2xl">Fresh from the order book</h2><a href="#/admin/orders" className="min-h-11 py-3 text-xs sm:text-sm underline">View all</a></div>{orderList(adminOrders.slice(0, 4), true)}</>}
+            {path === '/admin' && <>
+              {heading('A fresh start', 'Good things are baking.', 'Here’s a little look at your bakery today.')}
+
+              {(tomorrowDeliveryCount > 0 || todayDeliveryCount > 0 || overdueDeliveryCount > 0) && (
+                <div className="mb-6 rounded-xl border border-[#ddc8a6] bg-[#fbf5ee] p-4 sm:p-5 shadow-xs">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                    <div className="flex items-start gap-3">
+                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#f2e2d0] text-[#734738]">
+                        <Icon name="bell" className="!h-4 !w-4" />
+                      </span>
+                      <div>
+                        <h3 className="font-semibold text-sm sm:text-base text-[#432e26]">
+                          {tomorrowDeliveryCount > 0
+                            ? `Tomorrow’s Deliveries: ${tomorrowDeliveryCount} order${tomorrowDeliveryCount === 1 ? '' : 's'} scheduled for ${formatDeliveryDate(tomorrowStr)}`
+                            : todayDeliveryCount > 0
+                            ? `Today’s Deliveries: ${todayDeliveryCount} order${todayDeliveryCount === 1 ? '' : 's'} scheduled for delivery today`
+                            : `Overdue Delivery Notice: ${overdueDeliveryCount} order${overdueDeliveryCount === 1 ? ' needs' : 's need'} completion`}
+                        </h3>
+                        <p className="mt-1 text-xs sm:text-sm text-[#79695c]">
+                          {tomorrowDeliveryCount > 0
+                            ? 'Prioritize prep and packaging today so morning bakes are ready for dispatch.'
+                            : todayDeliveryCount > 0
+                            ? 'Active orders scheduled for dispatch and customer handover today.'
+                            : 'Review pending orders with past delivery dates to fulfill or update status.'}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (tomorrowDeliveryCount > 0) {
+                          setDeliveryDateFilter('tomorrow');
+                        } else if (todayDeliveryCount > 0) {
+                          setDeliveryDateFilter('today');
+                        } else {
+                          setDeliveryDateFilter('all');
+                        }
+                        go('/admin/orders');
+                      }}
+                      className="self-start sm:self-center shrink-0 min-h-10 rounded-lg bg-[#734738] px-4 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#583427] transition"
+                    >
+                      {tomorrowDeliveryCount > 0 ? 'View Tomorrow’s Orders →' : todayDeliveryCount > 0 ? 'View Today’s Orders →' : 'Review Orders →'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Upcoming Deliveries Dashboard Widget */}
+              <div className="mb-6 sm:mb-8">
+                <div className="flex items-center justify-between mb-3 sm:mb-4">
+                  <div>
+                    <h2 className="font-serif text-xl sm:text-2xl text-[#432e26]">Upcoming Deliveries</h2>
+                    <p className="text-xs sm:text-sm text-[#79695c]">Customer-selected delivery schedule commitments</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeliveryDateFilter('all');
+                      go('/admin/orders');
+                    }}
+                    className="text-xs sm:text-sm font-medium text-[#734738] hover:underline"
+                  >
+                    All scheduled orders →
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-4">
+                  {/* Today Card */}
+                  <div className="rounded-xl border border-[#e6dace] bg-white p-4 sm:p-5 flex flex-col justify-between">
+                    <div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs sm:text-sm font-medium text-[#79695c]">Today’s Deliveries</span>
+                        <span className="text-[11px] font-medium text-[#9b6255] bg-[#faf3ea] px-2 py-0.5 rounded">
+                          {formatDeliveryDate(todayStr)}
+                        </span>
+                      </div>
+                      <p className="mt-3 font-serif text-3xl sm:text-4xl text-[#432e26]">{todayDeliveryCount}</p>
+                      <p className="mt-1 text-xs text-[#79695c]">
+                        {todayDeliveryCount === 1 ? '1 order scheduled today' : `${todayDeliveryCount} orders scheduled today`}
+                      </p>
+                    </div>
+                    <div className="mt-4 pt-3 border-t border-[#f0e6dc]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeliveryDateFilter('today');
+                          go('/admin/orders');
+                        }}
+                        className="text-xs sm:text-sm font-semibold text-[#734738] hover:underline flex items-center gap-1"
+                      >
+                        View Orders →
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Tomorrow Card - Highlighted */}
+                  <div className="rounded-xl border-2 border-[#b8855a] bg-[#fbf5ee] p-4 sm:p-5 shadow-xs flex flex-col justify-between relative overflow-hidden">
+                    <div className="absolute top-0 right-0 bg-[#b8855a] text-white text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-bl">
+                      Priority Prep
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs sm:text-sm font-bold text-[#633a25]">Tomorrow’s Deliveries</span>
+                        <span className="text-[11px] font-semibold text-[#633a25] bg-[#ebd8c4] px-2 py-0.5 rounded">
+                          {formatDeliveryDate(tomorrowStr)}
+                        </span>
+                      </div>
+                      <p className="mt-3 font-serif text-3xl sm:text-4xl font-bold text-[#633a25]">{tomorrowDeliveryCount}</p>
+                      <p className="mt-1 text-xs font-medium text-[#84563a]">
+                        {tomorrowDeliveryCount === 1 ? '1 order needs preparation today' : `${tomorrowDeliveryCount} orders need preparation today`}
+                      </p>
+                    </div>
+                    <div className="mt-4 pt-3 border-t border-[#ecd9c7]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeliveryDateFilter('tomorrow');
+                          go('/admin/orders');
+                        }}
+                        className="text-xs sm:text-sm font-bold text-[#633a25] hover:underline flex items-center gap-1"
+                      >
+                        View Orders →
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Next 7 Days Card */}
+                  <div className="rounded-xl border border-[#e6dace] bg-white p-4 sm:p-5 flex flex-col justify-between">
+                    <div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs sm:text-sm font-medium text-[#79695c]">Next 7 Days</span>
+                        <span className="text-[11px] font-medium text-[#9b6255] bg-[#faf3ea] px-2 py-0.5 rounded">
+                          Next 7 days
+                        </span>
+                      </div>
+                      <p className="mt-3 font-serif text-3xl sm:text-4xl text-[#432e26]">{next7DaysDeliveryCount}</p>
+                      <p className="mt-1 text-xs text-[#79695c]">
+                        {next7DaysDeliveryCount === 1 ? '1 upcoming order in view' : `${next7DaysDeliveryCount} upcoming orders in view`}
+                      </p>
+                    </div>
+                    <div className="mt-4 pt-3 border-t border-[#f0e6dc]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeliveryDateFilter('next7');
+                          go('/admin/orders');
+                        }}
+                        className="text-xs sm:text-sm font-semibold text-[#734738] hover:underline flex items-center gap-1"
+                      >
+                        View Orders →
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="mb-6 sm:mb-8 grid grid-cols-1 xs:grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">{[['Today’s revenue', money(adminOrders.filter(o => o.status !== -1 && new Date(o.createdAt).toDateString() === new Date().toDateString()).reduce((s, o) => s + o.total, 0))], ['Total orders', adminOrders.length], ['Pending orders', pending.length], ['Completed orders', adminOrders.filter(o => o.status === 5).length]].map(([label, n]) => <div key={label} className="rounded-xl border border-[#e6dace] bg-white p-4 sm:p-5"><p className="text-xs sm:text-sm text-[#79695c]">{label}</p><p className="mt-2 sm:mt-3 font-serif text-2xl sm:text-3xl">{n}</p></div>)}</div><div className="mb-6 sm:mb-8 grid gap-4 sm:gap-6 xl:grid-cols-[1.5fr_1fr]"><div className="rounded-xl border border-[#e6dace] p-4 sm:p-6 bg-white overflow-hidden"><h2 className="font-serif text-xl sm:text-2xl">A week of sweetness</h2><p className="mt-1 sm:mt-2 text-xs sm:text-sm text-[#79695c]">Order value over the last seven days</p><SalesChart orders={adminOrders} range="Weekly" /></div><div className="rounded-xl bg-[#f5ecdf] p-4 sm:p-6"><h2 className="font-serif text-xl sm:text-2xl">Customer love</h2><p className="my-2 sm:my-3 font-serif text-4xl sm:text-5xl">{new Set(adminOrders.map(o => o.email)).size}</p><p className="mb-5 sm:mb-6 text-xs sm:text-sm text-[#79695c]">Unique customers across all orders</p><h3 className="mb-3 sm:mb-4 text-sm font-medium">Bestselling bakes</h3>{products.map(p => ({ p, count: adminOrders.filter(o => o.status !== -1).flatMap(o => o.items).filter(i => i.id === p.id).reduce((s, i) => s + i.qty, 0) })).sort((a, b) => b.count - a.count).slice(0, 3).map(({ p, count }) => <div className="mb-3 flex items-center justify-between gap-3 text-xs sm:text-sm" key={p.id}><span className="truncate">{p.name}</span><span className="shrink-0 text-[#79695c]">{count} sold</span></div>)}</div></div><div className="mb-4 sm:mb-5 flex items-center justify-between"><h2 className="font-serif text-xl sm:text-2xl">Fresh from the order book</h2><a href="#/admin/orders" className="min-h-11 py-3 text-xs sm:text-sm underline">View all</a></div>{orderList(adminOrders.slice(0, 4), true)}</>}
             {path === '/admin/orders' && <>
               <div className="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
                 {heading('The heart of your bakery', 'Every order, a happy moment.', 'Accept new orders and keep your customers in the loop.')}
@@ -5694,6 +6566,134 @@ export default function App() {
                   <option>In progress</option>
                   <option>Delivered</option>
                 </select>
+              </div>
+
+              {/* Delivery Date Filter Bar */}
+              <div className="mb-6 rounded-xl border border-[#e6dace] bg-white p-3.5 sm:p-4 shadow-2xs">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-[#79695c] mr-1">
+                      Delivery Schedule:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setDeliveryDateFilter('all')}
+                      className={`min-h-9 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+                        deliveryDateFilter === 'all'
+                          ? 'bg-[#734738] text-white shadow-xs'
+                          : 'bg-[#faf6ef] text-[#734738] border border-[#e2d5c8] hover:bg-[#f2e7d8]'
+                      }`}
+                    >
+                      All Orders ({adminOrders.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeliveryDateFilter('today')}
+                      className={`min-h-9 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer flex items-center gap-1.5 ${
+                        deliveryDateFilter === 'today'
+                          ? 'bg-[#734738] text-white shadow-xs'
+                          : 'bg-[#faf6ef] text-[#734738] border border-[#e2d5c8] hover:bg-[#f2e7d8]'
+                      }`}
+                    >
+                      <span>Today</span>
+                      <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-semibold ${
+                        deliveryDateFilter === 'today' ? 'bg-[#915b49] text-white' : 'bg-[#e9dacb] text-[#5e3b28]'
+                      }`}>
+                        {todayDeliveryCount}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeliveryDateFilter('tomorrow')}
+                      className={`min-h-9 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer flex items-center gap-1.5 ${
+                        deliveryDateFilter === 'tomorrow'
+                          ? 'bg-[#975c35] text-white font-semibold shadow-xs ring-2 ring-[#b8855a]/40'
+                          : 'bg-[#fbf5ee] text-[#84563a] border-2 border-[#b8855a] font-semibold hover:bg-[#f5e9dc]'
+                      }`}
+                    >
+                      <span>Tomorrow</span>
+                      <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                        deliveryDateFilter === 'tomorrow' ? 'bg-[#6b3c1b] text-white' : 'bg-[#ebd8c4] text-[#633a25]'
+                      }`}>
+                        {tomorrowDeliveryCount}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeliveryDateFilter('next7')}
+                      className={`min-h-9 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer flex items-center gap-1.5 ${
+                        deliveryDateFilter === 'next7'
+                          ? 'bg-[#734738] text-white shadow-xs'
+                          : 'bg-[#faf6ef] text-[#734738] border border-[#e2d5c8] hover:bg-[#f2e7d8]'
+                      }`}
+                    >
+                      <span>Next 7 Days</span>
+                      <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-semibold ${
+                        deliveryDateFilter === 'next7' ? 'bg-[#915b49] text-white' : 'bg-[#e9dacb] text-[#5e3b28]'
+                      }`}>
+                        {next7DaysDeliveryCount}
+                      </span>
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-2 md:pt-0 border-t md:border-t-0 border-[#f0e6dc]">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs text-[#79695c] whitespace-nowrap">Specific date:</span>
+                      <input
+                        type="date"
+                        value={customDeliveryDate}
+                        onChange={e => {
+                          setCustomDeliveryDate(e.target.value);
+                          if (e.target.value) {
+                            setDeliveryDateFilter('custom');
+                          }
+                        }}
+                        className="min-h-9 rounded-lg border border-[#ded3c9] bg-white px-2.5 py-1 text-xs text-[#432e26] outline-none focus:ring-2 focus:ring-[#ba7770]"
+                        aria-label="Filter by specific delivery date"
+                      />
+                    </div>
+                    {deliveryDateFilter !== 'all' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeliveryDateFilter('all');
+                          setCustomDeliveryDate('');
+                        }}
+                        className="min-h-9 text-xs text-[#974c40] hover:underline font-medium px-2"
+                      >
+                        Reset filter
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {deliveryDateFilter !== 'all' && (
+                  <div className="mt-2.5 pt-2 border-t border-[#f2e8de] flex items-center justify-between text-xs text-[#79695c]">
+                    <span>
+                      Showing <strong>{filteredAdminOrders.length}</strong> {filteredAdminOrders.length === 1 ? 'order' : 'orders'} scheduled for{' '}
+                      {deliveryDateFilter === 'today'
+                        ? `Today (${formatDeliveryDate(todayStr)})`
+                        : deliveryDateFilter === 'tomorrow'
+                        ? `Tomorrow (${formatDeliveryDate(tomorrowStr)})`
+                        : deliveryDateFilter === 'next7'
+                        ? 'the next 7 days'
+                        : customDeliveryDate
+                        ? formatDeliveryDate(customDeliveryDate)
+                        : 'selected date'}
+                      , sorted earliest first.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeliveryDateFilter('all');
+                        setCustomDeliveryDate('');
+                      }}
+                      className="text-[#734738] underline font-medium"
+                    >
+                      Show all orders
+                    </button>
+                  </div>
+                )}
               </div>
 
               {adminOrdersLoading && adminOrders.length === 0 ? (
@@ -5898,6 +6898,288 @@ export default function App() {
                         </div>
                       );
                     })}
+                  </div>
+                )}
+              </>
+            )}
+            {path === '/admin/showcase' && (
+              <>
+                <div className="flex flex-col xs:flex-row xs:items-start justify-between gap-3 sm:gap-4 mb-4 sm:mb-6">
+                  {heading(
+                    'Hero & Visual Banner Management',
+                    'Homepage Showcase.',
+                    'Configure promotional hero slides, festival specials, and featured treat banners for the customer storefront.'
+                  )}
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={loadAdminShowcase}
+                      disabled={showcaseLoading}
+                      title="Refresh showcase"
+                      aria-label="Refresh showcase"
+                      className="flex min-h-11 min-w-11 items-center justify-center rounded-md border border-[#b9a08e] text-[#734738] hover:bg-[#faf6ef] disabled:opacity-50 transition"
+                    >
+                      <Icon name="refresh" className={showcaseLoading ? 'animate-spin' : ''} />
+                    </button>
+                    {isAdminUser ? (
+                      <button
+                        type="button"
+                        className={`${button} w-full xs:w-auto shrink-0 justify-center`}
+                        onClick={() => {
+                          setIsNewShowcase(true);
+                          setEditShowcase({
+                            id: '',
+                            badge_text: 'Fresh from the Oven',
+                            heading: '',
+                            description: '',
+                            image_url: '',
+                            button_label: 'Explore Treats',
+                            button_destination: '/shop',
+                            featured_product_id: null,
+                            display_order: (showcasePromotions.length + 1) * 10,
+                            is_active: true,
+                          });
+                        }}
+                      >
+                        + Add Promotion
+                      </button>
+                    ) : (
+                      <span className="text-xs text-[#79695c] italic bg-[#faf6ef] border border-[#e8ded2] rounded px-3 py-1.5">
+                        Showcase edits reserved for Admin
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Dashboard Metrics Bar */}
+                <div className="mb-6 grid grid-cols-1 xs:grid-cols-3 gap-3 sm:gap-4">
+                  <div className="rounded-xl border border-[#e6dace] bg-white p-4">
+                    <p className="text-xs text-[#79695c]">Total Promotions</p>
+                    <p className="mt-1 font-serif text-2xl sm:text-3xl text-[#432e26]">
+                      {showcasePromotions.length}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-green-200 bg-green-50/50 p-4">
+                    <p className="text-xs text-green-800">Active on Homepage</p>
+                    <p className="mt-1 font-serif text-2xl sm:text-3xl text-green-900">
+                      {showcasePromotions.filter(p => p.is_active).length}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-[#e8ded2] bg-[#faf6ef] p-4">
+                    <p className="text-xs text-[#79695c]">Draft / Hidden</p>
+                    <p className="mt-1 font-serif text-2xl sm:text-3xl text-[#6d5c50]">
+                      {showcasePromotions.filter(p => !p.is_active).length}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Graceful Database Notice if table migration is pending */}
+                {showcaseError && (
+                  <div className="mb-6 rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs sm:text-sm text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <span className="font-semibold text-amber-800">Showcase Notice:</span>
+                      <span>{showcaseError}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={loadAdminShowcase}
+                      className="self-start sm:self-center min-h-9 px-4 py-1.5 rounded-md bg-[#734738] text-white font-medium hover:bg-[#5a362b] text-xs shrink-0"
+                    >
+                      Retry Connection
+                    </button>
+                  </div>
+                )}
+
+                {/* Permanent Fallback Info Card */}
+                <div className="mb-6 rounded-xl border border-[#ded2c4] bg-[#faf6ef] p-4 text-xs sm:text-sm text-[#79695c] flex items-start gap-3">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-full bg-[#f2e2d0] text-[#734738] shrink-0 mt-0.5">
+                    <Icon name="sparkles" className="!w-4 !h-4" />
+                  </div>
+                  <div>
+                    <p className="font-semibold text-[#432e26]">Automated Homepage Fallback Active</p>
+                    <p className="mt-0.5 leading-relaxed">
+                      If zero active promotions are enabled, the storefront automatically displays the permanent default strawberry cake hero with original handcrafted bakery messaging.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Promotions Visual List */}
+                {showcaseLoading && showcasePromotions.length === 0 ? (
+                  <div className="rounded-xl border border-[#e6dace] bg-white p-12 text-center">
+                    <div className="mx-auto h-8 w-8 animate-spin rounded-full border-2 border-[#8b6244] border-t-transparent mb-3" />
+                    <p className="text-sm font-medium text-[#76685d]">Loading showcase promotions...</p>
+                  </div>
+                ) : !showcaseLoading && showcasePromotions.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-[#d6c4b5] bg-white p-8 sm:p-12 text-center">
+                    <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-full bg-[#faf6ef] text-[#8b6244]">
+                      <Icon name="image" className="!h-7 !w-7" />
+                    </div>
+                    <h3 className="font-serif text-xl text-[#432e26]">No custom promotions recorded</h3>
+                    <p className="mt-1 text-xs sm:text-sm text-[#79695c] max-w-md mx-auto">
+                      Click "+ Add Promotion" above to publish your first homepage promotional slide.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid gap-4 sm:gap-6 grid-cols-1 md:grid-cols-2 lg:grid-cols-3">
+                    {showcasePromotions
+                      .sort((a, b) => a.display_order - b.display_order)
+                      .map((promo, idx, arr) => {
+                        const featuredProd = promo.featured_product_id
+                          ? products.find(p => p.id === promo.featured_product_id)
+                          : null;
+                        const isToggling = togglingShowcaseId === promo.id;
+                        const isDeleting = deletingShowcaseId === promo.id;
+                        const isReordering = reorderingShowcaseId === promo.id;
+
+                        return (
+                          <div
+                            key={promo.id}
+                            className={`flex flex-col justify-between rounded-xl border bg-white overflow-hidden shadow-2xs transition hover:shadow-sm ${
+                              promo.is_active ? 'border-[#e6dace]' : 'border-dashed border-[#d5c3b2] bg-[#fbf9f6]'
+                            }`}
+                          >
+                            <div>
+                              {/* Promo Image Container */}
+                              <div className="relative h-44 w-full bg-[#f4ebde] overflow-hidden">
+                                {promo.image_url ? (
+                                  <Photo
+                                    src={promo.image_url}
+                                    alt={promo.heading}
+                                    className="h-full w-full object-cover"
+                                  />
+                                ) : (
+                                  <div className="flex h-full w-full items-center justify-center text-[#9b6655]">
+                                    <Icon name="image" className="!w-10 !h-10 opacity-60" />
+                                  </div>
+                                )}
+                                <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+                                  <span
+                                    className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[10px] font-bold tracking-wider uppercase border shadow-xs ${
+                                      promo.is_active
+                                        ? 'border-green-300 bg-green-50 text-green-900'
+                                        : 'border-stone-300 bg-stone-100 text-stone-600'
+                                    }`}
+                                  >
+                                    {promo.is_active ? '● Live' : '○ Draft'}
+                                  </span>
+                                  {promo.badge_text && (
+                                    <span className="inline-flex items-center rounded-full bg-[#432e26]/85 backdrop-blur-xs px-2.5 py-0.5 text-[10px] font-medium text-white shadow-xs">
+                                      {promo.badge_text}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="absolute top-2.5 right-2.5 bg-white/90 backdrop-blur-xs px-2 py-0.5 rounded text-[10px] font-mono font-bold text-[#634839] shadow-xs">
+                                  #{promo.display_order}
+                                </div>
+                              </div>
+
+                              {/* Details */}
+                              <div className="p-4 sm:p-5">
+                                <h3 className="font-serif text-lg sm:text-xl font-medium text-[#432e26] line-clamp-2">
+                                  {promo.heading}
+                                </h3>
+                                <p className="mt-1 text-xs text-[#79695c] line-clamp-2 leading-relaxed">
+                                  {promo.description || <span className="italic text-[#a8978a]">No description provided</span>}
+                                </p>
+
+                                <div className="mt-3.5 space-y-1.5 border-t border-[#f0e6dc] pt-3 text-xs">
+                                  <div className="flex justify-between items-center text-[#79695c]">
+                                    <span className="font-medium text-[#432e26]">Button CTA:</span>
+                                    <span className="font-semibold text-[#8b5943] bg-[#faf3ea] px-2 py-0.5 rounded text-[11px]">
+                                      {promo.button_label} → {promo.button_destination}
+                                    </span>
+                                  </div>
+                                  {featuredProd && (
+                                    <div className="flex justify-between items-center text-[#79695c]">
+                                      <span className="font-medium text-[#432e26]">Featured Bake:</span>
+                                      <span className="truncate max-w-[170px] text-[#432e26] font-medium">
+                                        {featuredProd.name} ({money(featuredProd.price)})
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Actions Toolbar */}
+                            <div className="p-3 sm:px-4 bg-[#faf6ef] border-t border-[#ede3d7] flex items-center justify-between gap-2">
+                              {/* Order & Visibility */}
+                              <div className="flex items-center gap-1.5">
+                                {isAdminUser && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={idx === 0 || isReordering}
+                                      onClick={() => handleMoveShowcaseOrder(promo, 'up')}
+                                      title="Move earlier in showcase"
+                                      aria-label={`Move ${promo.heading} earlier`}
+                                      className="min-h-8 min-w-8 flex items-center justify-center rounded border border-[#ddcebd] bg-white text-xs hover:bg-[#f2e7d8] disabled:opacity-40 disabled:cursor-not-allowed"
+                                    >
+                                      ▲
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={idx === arr.length - 1 || isReordering}
+                                      onClick={() => handleMoveShowcaseOrder(promo, 'down')}
+                                      title="Move later in showcase"
+                                      aria-label={`Move ${promo.heading} later`}
+                                      className="min-h-8 min-w-8 flex items-center justify-center rounded border border-[#ddcebd] bg-white text-xs hover:bg-[#f2e7d8] disabled:opacity-40 disabled:cursor-not-allowed"
+                                    >
+                                      ▼
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={isToggling || !isAdminUser}
+                                  onClick={() => handleToggleShowcaseActive(promo)}
+                                  className={`min-h-8 rounded-md px-2.5 text-xs font-medium border transition disabled:opacity-50 disabled:cursor-not-allowed ${
+                                    promo.is_active
+                                      ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                                      : 'border-green-200 bg-green-50 text-green-800 hover:bg-green-100'
+                                  }`}
+                                >
+                                  {isToggling ? '...' : promo.is_active ? 'Draft' : 'Publish'}
+                                </button>
+                              </div>
+
+                              {/* Edit & Delete */}
+                              <div className="flex items-center gap-1">
+                                {isAdminUser ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      aria-label={`Edit ${promo.heading}`}
+                                      onClick={() => {
+                                        setIsNewShowcase(false);
+                                        setEditShowcase(promo);
+                                      }}
+                                      className="flex min-h-8 min-w-8 items-center justify-center rounded hover:bg-stone-200/60 text-[#432e26]"
+                                    >
+                                      <Icon name="edit" className="!w-4 !h-4" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      aria-label={`Delete ${promo.heading}`}
+                                      disabled={isDeleting}
+                                      onClick={() => handleDeleteShowcase(promo)}
+                                      className="flex min-h-8 min-w-8 items-center justify-center rounded text-red-800 hover:bg-red-50 disabled:opacity-50"
+                                    >
+                                      {isDeleting ? (
+                                        <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-red-800 border-t-transparent" />
+                                      ) : (
+                                        <Icon name="trash" className="!w-4 !h-4" />
+                                      )}
+                                    </button>
+                                  </>
+                                ) : (
+                                  <span className="text-xs text-[#79695c]">View only</span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
                   </div>
                 )}
               </>
@@ -6756,9 +8038,9 @@ export default function App() {
       </main>
     )}
 
-    {!isAdmin && !isKnownCustomerRoute && <main className="mx-auto max-w-[800px] px-4 sm:px-6 py-12 sm:py-20 text-center"><div className="mx-auto mb-5 sm:mb-6 flex h-16 w-16 sm:h-20 sm:w-20 items-center justify-center rounded-full border border-[#d8c5b2] bg-[#f8f1e7]"><Icon name="cake" className="!h-8 !w-8 sm:!h-10 sm:!w-10 text-[#8b6244]" /></div><p className="mb-2 text-[10px] sm:text-xs font-semibold uppercase tracking-[.2em] text-[#9b6255]">Error 404</p><h1 className="font-serif text-3xl sm:text-4xl md:text-5xl">A recipe gone missing.</h1><p className="mx-auto mb-6 sm:mb-8 mt-3 sm:mt-4 max-w-md text-xs sm:text-sm leading-6 text-[#79695c]">We couldn’t find the sweet treat or page you were looking for. It might have been moved, renamed, or nibbled away!</p><div className="flex flex-col xs:flex-row flex-wrap justify-center gap-3 sm:gap-4"><button className={`${button} justify-center`} onClick={() => go('/')}>Back to Home</button><button className="min-h-11 rounded-md border border-[#b9a08e] px-6 text-xs sm:text-sm font-medium transition hover:bg-[#734738] hover:text-white justify-center" onClick={() => shop()}>Explore our bakes</button></div></main>}
+    {!isAdmin && !isKnownCustomerRoute && <main className="mx-auto max-w-[800px] px-4 sm:px-6 py-12 sm:py-20 text-center"><div className="mx-auto mb-5 sm:mb-6 flex h-16 w-16 sm:h-20 sm:w-20 items-center justify-center rounded-full border border-[#d8c5b2] bg-[#f8f1e7]"><Icon name="cake" className="!h-8 !w-8 sm:!h-10 sm:!w-10 text-[#8b6244]" /></div><p className="mb-2 text-[10px] sm:text-xs font-semibold uppercase tracking-[.2em] text-[#9b6255]">Error 404</p><h1 className="font-serif text-3xl sm:text-4xl md:text-5xl">A recipe gone missing.</h1><p className="mx-auto mb-6 sm:mb-8 mt-3 sm:mt-4 max-w-md text-xs sm:text-sm leading-6 text-[#79695c]">We couldn’t find the sweet treat or page you were looking for. It might have been moved, renamed, or nibbled away!</p><div className="flex flex-col xs:flex-row flex-wrap justify-center gap-3 sm:gap-4"><button className={`${button} justify-center`} onClick={() => go('/')}>Back to Home</button><button className="min-h-11 rounded-lg border border-[#b9a08e] px-6 text-xs sm:text-sm font-medium transition hover:bg-[#734738] hover:text-white justify-center" onClick={() => shop()}>Explore our bakes</button></div></main>}
 
-    {!isAdmin && <footer className="border-t border-[#e6dbce] bg-[#f3ebdf]"><div className="mx-auto grid max-w-[1360px] gap-6 sm:gap-8 px-4 sm:px-6 py-8 sm:py-12 grid-cols-1 xs:grid-cols-2 md:grid-cols-[1.5fr_1fr_1fr_1.2fr] lg:px-12"><div className="col-span-1 xs:col-span-2 md:col-span-1">{logo}<p className="mt-4 sm:mt-5 max-w-xs text-xs sm:text-sm leading-6 sm:leading-7 text-[#725e4e]">Handcrafted with love.<br />For the moments that matter.</p><a href="#/admin" className="mt-3 sm:mt-4 inline-flex min-h-10 sm:min-h-11 items-center text-xs underline underline-offset-4">Bakery team · Admin preview ↗</a></div><div><h3 className="mb-3 sm:mb-4 text-xs sm:text-sm font-medium uppercase tracking-wider text-[#6a5445]">A little exploring</h3>{['All treats', 'Birthday Cakes', 'Cupcakes', 'Wedding Cakes'].map(c => <button className="block min-h-9 sm:min-h-11 text-xs sm:text-sm text-[#725e4e] hover:text-[#432e26]" key={c} onClick={() => shop(c)}>{c}</button>)}</div><div><h3 className="mb-3 sm:mb-4 text-xs sm:text-sm font-medium uppercase tracking-wider text-[#6a5445]">Here to help</h3>{[['About Us', '/about'], ['Contact & Location', '/contact'], ['My account', '/account'], ['Track your order', '/track-order'], ['Your shopping bag', '/cart']].map(([t, p]) => <a href={`#${p}`} key={t} className="flex min-h-9 sm:min-h-11 items-center text-xs sm:text-sm text-[#725e4e] hover:text-[#432e26]">{t}</a>)}</div><div className="col-span-1 xs:col-span-2 md:col-span-1"><h3 className="mb-3 sm:mb-4 text-xs sm:text-sm font-medium uppercase tracking-wider text-[#6a5445]">Contact & Visit</h3><a href={`tel:${business.phone}`} className="flex min-h-9 sm:min-h-11 items-center text-xs sm:text-sm text-[#725e4e] font-medium hover:underline">{business.phone}</a>{business.email && <a href={`mailto:${business.email}`} className="flex min-h-9 sm:min-h-11 items-center text-xs sm:text-sm text-[#725e4e] hover:underline">{business.email}</a>}<p className="mt-1 sm:mt-2 text-xs sm:text-sm leading-relaxed text-[#725e4e]">{business.address}</p><a href={business.mapsUrl} target="_blank" rel="noopener noreferrer" className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-[#8b5943] underline underline-offset-4 hover:text-[#5e3825]">Get Directions on Google Maps ↗</a></div></div><div className="border-t border-[#e0d3c2] px-4 sm:px-5 py-4 sm:py-5 text-center text-[11px] sm:text-xs text-[#725e4e] flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-3"><span>© {new Date().getFullYear()} {business.name}. Made with a little extra love.</span><span className="hidden sm:inline">·</span><span>Local frontend preview · No real payments</span></div></footer>}
+    {!isAdmin && <footer className="border-t border-[#e6dbce] bg-[#f3ebdf]"><div className="mx-auto grid max-w-[1360px] gap-6 sm:gap-8 px-4 sm:px-6 py-8 sm:py-12 grid-cols-1 xs:grid-cols-2 md:grid-cols-[1.5fr_1fr_1fr_1.2fr] lg:px-12"><div className="col-span-1 xs:col-span-2 md:col-span-1">{logo}<p className="mt-4 sm:mt-5 max-w-xs text-xs sm:text-sm leading-6 sm:leading-7 text-[#79695c]">Handcrafted with love.<br />For the moments that matter.</p><a href="#/admin" className="mt-3 sm:mt-4 inline-flex min-h-10 sm:min-h-11 items-center text-xs underline underline-offset-4">Bakery team · Admin preview ↗</a></div><div><h3 className="mb-3 sm:mb-4 text-xs sm:text-sm font-medium uppercase tracking-wider text-[#6a5445]">A little exploring</h3>{['All treats', 'Birthday Cakes', 'Cupcakes', 'Wedding Cakes'].map(c => <button className="block min-h-9 sm:min-h-11 text-xs sm:text-sm text-[#79695c] hover:text-[#432e26]" key={c} onClick={() => shop(c)}>{c}</button>)}</div><div><h3 className="mb-3 sm:mb-4 text-xs sm:text-sm font-medium uppercase tracking-wider text-[#6a5445]">Here to help</h3>{[['About Us', '/about'], ['Contact & Location', '/contact'], ['My account', '/account'], ['Track your order', '/track-order'], ['Your shopping bag', '/cart']].map(([t, p]) => <a href={`#${p}`} key={t} className="flex min-h-9 sm:min-h-11 items-center text-xs sm:text-sm text-[#79695c] hover:text-[#432e26]">{t}</a>)}</div><div className="col-span-1 xs:col-span-2 md:col-span-1"><h3 className="mb-3 sm:mb-4 text-xs sm:text-sm font-medium uppercase tracking-wider text-[#6a5445]">Contact & Visit</h3><a href={`tel:${business.phone}`} className="flex min-h-9 sm:min-h-11 items-center text-xs sm:text-sm text-[#79695c] font-medium hover:underline">{business.phone}</a>{business.email && <a href={`mailto:${business.email}`} className="flex min-h-9 sm:min-h-11 items-center text-xs sm:text-sm text-[#79695c] hover:underline">{business.email}</a>}<p className="mt-1 sm:mt-2 text-xs sm:text-sm leading-relaxed text-[#79695c]">{business.address}</p><a href={business.mapsUrl} target="_blank" rel="noopener noreferrer" className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-[#8b5943] underline underline-offset-4 hover:text-[#5e3825]">Get Directions on Google Maps ↗</a></div></div><div className="border-t border-[#e0d3c2] px-4 sm:px-5 py-4 sm:py-5 text-center text-[11px] sm:text-xs text-[#79695c] flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-3"><span>© {new Date().getFullYear()} {business.name}. Made with a little extra love.</span><span className="hidden sm:inline">·</span><span>Local frontend preview · No real payments</span></div></footer>}
 
     {selected && <Modal title="A little closer to delicious." close={() => setSelected(null)}><div className="grid gap-4 sm:gap-6 md:grid-cols-2"><div><Photo src={selected.image} alt={selected.name} className="aspect-square w-full rounded-xl object-cover" /><div className="mt-3 flex gap-2 sm:gap-3">{[selected.image, '/images/strawberry-hero.png'].map((src, i) => <button key={i} className="overflow-hidden rounded-lg border border-[#d6c3ae]" aria-label={`View gallery image ${i + 1}`} onClick={() => setSelected({ ...selected, image: src })}><Photo src={src} alt={`Cake gallery ${i + 1}`} className="h-16 w-16 sm:h-20 sm:w-20 object-cover" /></button>)}</div></div><div><p className="text-[10px] sm:text-xs uppercase tracking-widest text-[#946346]">{selected.category} · ★ {selected.rating}</p><h3 className="my-2 sm:my-3 font-serif text-2xl sm:text-3xl">{selected.name}</h3><p className="text-xs sm:text-sm leading-6 sm:leading-7 text-[#79695c]">{selected.description}</p><p className="my-3 sm:my-5 text-xl sm:text-2xl font-semibold">{(() => { const matchingVariant = selected.variants?.find(v => v.weight_label === weight); const calculatedPrice = matchingVariant ? (matchingVariant.calculated_price ?? Math.round(selected.price * matchingVariant.price_multiplier)) : Math.round(selected.price * ({ '500g': 1, '1kg': 1.9, '1.5kg': 2.8, '2kg': 3.7 }[weight] || 1)); return money(calculatedPrice); })()}</p><div className="grid gap-3 sm:gap-4"><div className="grid grid-cols-1 xs:grid-cols-2 gap-2 sm:gap-3"><Field label="Weight"><select className={field} value={weight} onChange={e => setWeight(e.target.value)}>{(selected.variants && selected.variants.length > 0 ? selected.variants.filter(v => v.is_active).map(v => v.weight_label) : ['500g', '1kg', '1.5kg', '2kg']).map(w => <option key={w}>{w}</option>)}</select></Field><Field label="Made your way"><select value={egg} onChange={e => setEgg(e.target.value)} className={field}>{selected.is_eggless_available !== false && <option>Eggless</option>}{selected.is_with_egg_available && <option>With egg</option>}{selected.is_eggless_available === false && !selected.is_with_egg_available && <option>Eggless</option>}</select></Field></div><Field label="A message on your cake (optional)"><input maxLength={40} value={message} onChange={e => setMessage(e.target.value)} placeholder="Happy birthday, lovely!" className={field} /></Field><div className="grid grid-cols-1 xs:grid-cols-2 gap-2 sm:gap-3"><Field label="Delivery date"><input type="date" min={new Date().toLocaleDateString('en-CA')} value={date} onChange={e => setDate(e.target.value)} className={field} /></Field><Field label="Quantity"><input type="number" min={1} max={20} value={qty} onChange={e => setQty(Math.max(1, Math.min(20, Number(e.target.value))))} className={field} /></Field></div><button disabled={!selected.available} className={`${button} w-full min-h-12 justify-center text-sm sm:text-base`} onClick={() => addToCart(selected, true)}><Icon name="bag" />{selected.available ? 'Add a little happiness to your bag' : 'Currently unavailable'}</button><p className="text-[11px] sm:text-xs text-[#79695c]">Contains dairy, gluten, and may contain nuts.</p></div></div></div></Modal>}
     {editProduct && (
@@ -7127,7 +8409,438 @@ export default function App() {
         </form>
       </Modal>
     )}
-    {detail && <Modal title={`Order #${detail.id}`} close={() => setDetail(null)}><p className="mb-4 sm:mb-6 text-xs sm:text-sm text-[#79695c]">{detail.rawStatus === 'awaiting_payment' ? 'Awaiting Payment' : `Placed ${new Date(detail.createdAt).toLocaleString()}`} · {detail.payment}{detail.paymentStatus ? ` · ${detail.rawStatus === 'awaiting_payment' ? 'Payment Pending' : `Payment: ${detail.paymentStatus.toUpperCase()}`}` : ''}</p><div className="mb-6 sm:mb-7 grid grid-cols-3 sm:grid-cols-6 gap-2 sm:gap-3">{steps.map((s, i) => { const isStepCompleted = detail.rawStatus === 'awaiting_payment' ? false : detail.status >= i; return <div key={s} className="text-center"><div className={`mx-auto mb-1.5 sm:mb-2 flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full border ${isStepCompleted ? 'border-[#8b634b] bg-[#8b634b] text-white' : 'border-[#d7cbbb] text-[#79695c]'}`}>{isStepCompleted ? <Icon name="check" className="!h-3.5 !w-3.5 sm:!h-4 sm:!w-4" /> : <span className="text-[10px] sm:text-xs">{i + 1}</span>}</div><p className="px-0.5 text-[10px] sm:text-xs truncate">{s}</p></div>; })}</div>{detail.status === -1 && <p className="mb-4 sm:mb-5 rounded bg-red-50 p-3 text-xs sm:text-sm text-red-800">This order was rejected or cancelled. Please contact the bakery for help.</p>}<div className="space-y-2.5 sm:space-y-3">{detail.items.map(p => <div key={p.key} className="flex flex-col xs:flex-row items-start xs:items-center gap-2.5 sm:gap-4 rounded-lg bg-[#f7f1e8] p-2.5 sm:p-3"><Photo src={p.image} alt={p.name} className="h-14 w-14 sm:h-16 sm:w-16 rounded object-cover shrink-0" /><div className="flex-1 min-w-0"><p className="text-xs sm:text-sm font-medium truncate">{p.qty} × {p.name}</p><p className="mt-0.5 text-[11px] sm:text-xs text-[#79695c]">{p.weight} · {p.egg}{p.message && ` · “${p.message}”`}</p></div><span className="text-xs sm:text-sm font-semibold shrink-0">{money(p.unitPrice * p.qty)}</span></div>)}</div><div className="my-4 sm:my-5 grid gap-3 sm:gap-4 rounded-lg border border-[#e7ddd2] p-3 sm:p-4 text-xs sm:text-sm md:grid-cols-2"><div><p className="mb-1.5 sm:mb-2 font-semibold">Delivering a little happiness to</p><p className="leading-relaxed text-[#79695c]">{detail.customer}<br />{detail.phone}<br />{detail.address}</p></div><div><p className="mb-1.5 sm:mb-2 font-semibold">The perfect moment</p><p className="leading-relaxed text-[#79695c]">{detail.date}<br />{detail.time}<br />{detail.instructions || 'No special instructions'}</p></div></div>{detail.timeline && detail.timeline.length > 0 && <div className="my-4 rounded-lg border border-[#eee5dc] bg-[#faf6ef] p-3 sm:p-4 text-xs sm:text-sm"><p className="mb-2 font-semibold text-[#432e26]">Status Timeline</p><div className="space-y-2">{detail.timeline.map((entry, idx) => <div key={idx} className="flex items-start gap-2 text-xs text-[#79695c]"><span className="h-2 w-2 rounded-full bg-[#8b634b] mt-1 shrink-0" /><div className="flex-1"><span className="font-medium text-[#432e26] capitalize">{entry.status.replace(/_/g, ' ')}</span>{entry.notes && <span className="ml-1 text-[#79695c]">· {entry.notes}</span>}<span className="block text-[11px] text-[#9b897b]">{new Date(entry.created_at).toLocaleString()}</span></div></div>)}</div></div>}<div className="mb-4 sm:mb-5 border-t border-[#eee5dc] pt-3 text-xs sm:text-sm space-y-1">{detail.subtotal !== undefined && <div className="flex justify-between text-[#79695c]"><span>Subtotal</span><span>{money(detail.subtotal)}</span></div>}{detail.deliveryFee !== undefined && <div className="flex justify-between text-[#79695c]"><span>Delivery fee</span><span>{detail.deliveryFee === 0 ? 'FREE' : money(detail.deliveryFee)}</span></div>}{detail.discount ? <div className="flex justify-between text-[#8b5943]"><span>Discount</span><span>-{money(detail.discount)}</span></div> : null}<div className="flex justify-between text-base sm:text-lg font-semibold pt-1 border-t border-[#eee5dc]"><span>Total paid / payable</span><span>{money(detail.total)}</span></div></div>{isAdmin ? <div className="flex flex-col xs:flex-row flex-wrap gap-2 sm:gap-3">{detail.rawStatus !== 'awaiting_payment' && detail.status >= 0 && detail.status < 5 && <button disabled={updatingOrderId === detail.id} className={`${button} justify-center w-full xs:w-auto flex-1 disabled:opacity-50 disabled:cursor-not-allowed`} onClick={() => updateStatus(detail.id, detail.status + 1)}>{updatingOrderId === detail.id ? 'Updating status...' : ['Accept order', 'Mark preparing', 'Mark ready for pickup', 'Mark out for delivery', 'Mark delivered'][detail.status]}</button>}{detail.rawStatus !== 'awaiting_payment' && detail.status === 0 && <button disabled={updatingOrderId === detail.id} className="min-h-11 rounded-md border border-red-200 px-5 text-xs sm:text-sm text-red-800 hover:bg-red-50 justify-center w-full xs:w-auto disabled:opacity-50 disabled:cursor-not-allowed" onClick={() => updateStatus(detail.id, -1)}>Reject order</button>}</div> : <button className={`${button} justify-center w-full`} onClick={() => { setCart(old => [...old, ...detail.items.map((p, i) => ({ ...p, key: `${Date.now()}-${i}`, date: '' }))]); setDetail(null); go('/cart'); notify('Your favourite treats are back in your bag.'); }}>Reorder these treats</button>}</Modal>}
+    {editShowcase && (
+      <Modal
+        title={isNewShowcase ? 'Create a Homepage Showcase Promotion' : `Edit Promotion: "${editShowcase.heading || 'Showcase'}"`}
+        close={() => {
+          if (!isSavingShowcase && !isUploadingShowcaseImage) {
+            setEditShowcase(null);
+            setIsNewShowcase(false);
+          }
+        }}
+      >
+        <form onSubmit={handleSaveShowcase} className="grid gap-3 sm:gap-4">
+          <Field label="Promotion Heading *">
+            <input
+              name="heading"
+              defaultValue={editShowcase.heading}
+              required
+              maxLength={120}
+              disabled={isSavingShowcase}
+              className={field}
+              placeholder="e.g. Festival Plum Cake Specials"
+            />
+          </Field>
+
+          <div className="grid gap-3 sm:gap-4 md:grid-cols-2">
+            <Field label="Badge Text (optional)">
+              <input
+                name="badge_text"
+                defaultValue={editShowcase.badge_text || ''}
+                maxLength={50}
+                disabled={isSavingShowcase}
+                className={field}
+                placeholder="e.g. Weekend Delight, Bestseller"
+              />
+            </Field>
+
+            <Field label="Display Order (number)">
+              <input
+                type="number"
+                name="display_order"
+                defaultValue={editShowcase.display_order ?? 0}
+                disabled={isSavingShowcase}
+                className={field}
+                placeholder="0"
+              />
+            </Field>
+          </div>
+
+          <Field label="Short Description">
+            <textarea
+              name="description"
+              defaultValue={editShowcase.description || ''}
+              disabled={isSavingShowcase}
+              className={field}
+              rows={2}
+              maxLength={250}
+              placeholder="Describe the promotion or handcrafted treat flavors..."
+            />
+          </Field>
+
+          {/* Promotional Image Upload & Preview */}
+          <div className="rounded-xl border border-[#e7ddd2] bg-[#faf6ef] p-3 sm:p-4">
+            <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-[#796353]">Promotional Banner Image *</p>
+            <div className="flex flex-col sm:flex-row items-center gap-4">
+              <div className="h-28 w-44 overflow-hidden rounded-lg border border-[#dfd2c4] bg-white shrink-0 shadow-xs">
+                {editShowcase.image_url ? (
+                  <Photo
+                    src={editShowcase.image_url}
+                    alt={editShowcase.heading || 'Promotional preview'}
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center bg-[#f4ebde] text-[#a0745f]">
+                    <Icon name="image" className="!h-10 !w-10 opacity-70" />
+                  </div>
+                )}
+              </div>
+              <div className="flex-1 min-w-0 space-y-1 text-center sm:text-left">
+                <p className="text-xs sm:text-sm font-medium text-[#443026] truncate">
+                  {editShowcase.image_url ? 'Banner image connected' : 'No image connected'}
+                </p>
+                <p className="text-[11px] sm:text-xs text-[#79695c]">
+                  Upload a high-resolution promotional image (JPEG, PNG, WebP, AVIF up to 5 MB). Camera and gallery capture supported on mobile.
+                </p>
+                {isUploadingShowcaseImage && (
+                  <p className="flex items-center justify-center sm:justify-start gap-1.5 text-xs font-semibold text-[#8b5943]">
+                    <span className="h-3 w-3 animate-spin rounded-full border-2 border-[#8b5943] border-t-transparent" />
+                    Uploading to Supabase Storage...
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <Field label="Upload Image from Device (Camera or Photo Gallery)">
+            <input
+              type="file"
+              accept="image/jpeg,image/png,image/webp,image/avif"
+              disabled={isSavingShowcase || isUploadingShowcaseImage}
+              className={`${field} file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-[#8b5943] file:text-white hover:file:bg-[#734738] file:cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed`}
+              onChange={async e => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+
+                if (isUploadingShowcaseImage) return;
+
+                const allowedTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/avif'];
+                if (!allowedTypes.includes(file.type.toLowerCase())) {
+                  notify('Unsupported image type. Please select a JPEG, PNG, WebP, or AVIF image.');
+                  e.target.value = '';
+                  return;
+                }
+
+                if (file.size > 5 * 1024 * 1024) {
+                  notify('Image file exceeds the 5 MB limit. Please select a smaller image.');
+                  e.target.value = '';
+                  return;
+                }
+
+                setIsUploadingShowcaseImage(true);
+                notify('Uploading banner image to Supabase Storage...');
+
+                try {
+                  const { publicUrl, error } = await uploadProductImage(file);
+                  if (error || !publicUrl) {
+                    notify(`Image upload failed: ${error?.message || 'Unknown error'}`);
+                    return;
+                  }
+                  setEditShowcase(prev => (prev ? { ...prev, image_url: publicUrl } : prev));
+                  notify('Promotional image uploaded and connected!');
+                } catch (err: unknown) {
+                  const msg = err instanceof Error ? err.message : 'Upload failed.';
+                  notify(`Error: ${msg}`);
+                } finally {
+                  setIsUploadingShowcaseImage(false);
+                  e.target.value = '';
+                }
+              }}
+            />
+          </Field>
+
+          {/* CTA & Destination */}
+          <div className="grid gap-3 sm:gap-4 md:grid-cols-2">
+            <Field label="Button Label">
+              <input
+                name="button_label"
+                defaultValue={editShowcase.button_label || 'Explore Treats'}
+                maxLength={40}
+                disabled={isSavingShowcase}
+                className={field}
+                placeholder="e.g. Find your sweet treat"
+              />
+            </Field>
+
+            <Field label="Button Destination">
+              <select
+                name="button_destination"
+                defaultValue={editShowcase.button_destination || '/shop'}
+                disabled={isSavingShowcase}
+                className={field}
+              >
+                <option value="/shop">All Treats (/shop)</option>
+                {categoriesList.map(c => (
+                  <option key={c} value={`/shop?category=${encodeURIComponent(c)}`}>
+                    Collection: {c}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          </div>
+
+          {/* Optional Featured Product Selector */}
+          <Field label="Featured Bakery Product (optional)">
+            <select
+              name="featured_product_id"
+              defaultValue={editShowcase.featured_product_id ? String(editShowcase.featured_product_id) : ''}
+              disabled={isSavingShowcase}
+              className={field}
+            >
+              <option value="">None (General Promotion)</option>
+              {products.map(p => (
+                <option key={p.id} value={p.id}>
+                  {p.name} — {p.category} ({money(p.price)})
+                </option>
+              ))}
+            </select>
+          </Field>
+
+          {/* Storefront Active Toggle */}
+          <label className="flex min-h-11 items-center gap-2.5 text-xs sm:text-sm cursor-pointer select-none">
+            <input
+              type="checkbox"
+              name="is_active"
+              defaultChecked={editShowcase.is_active}
+              disabled={isSavingShowcase}
+              className="accent-[#734738] h-4 w-4 rounded"
+            />
+            <span className="font-medium text-[#432e26]">Active on Storefront</span>
+            <span className="text-[#79695c] text-xs">(Untick to save as draft / hidden)</span>
+          </label>
+
+          <button
+            type="submit"
+            disabled={isSavingShowcase || isUploadingShowcaseImage}
+            className={`${button} justify-center min-h-12 w-full xs:w-auto disabled:opacity-50 disabled:cursor-not-allowed`}
+          >
+            {isSavingShowcase
+              ? 'Saving promotion...'
+              : isNewShowcase
+              ? 'Publish promotion'
+              : 'Save promotion changes'}
+          </button>
+        </form>
+      </Modal>
+    )}
+    {detail && (() => {
+      const isCod = (detail.payment || '').toLowerCase().includes('cash on delivery') || (detail.payment || '').toLowerCase().includes('cod');
+      const rawStatusLower = (detail.rawStatus || '').toLowerCase();
+      const paymentStatusLower = (detail.paymentStatus || '').toLowerCase();
+
+      const formattedDeliveryDate = (() => {
+        if (!detail.date) return 'Date not specified';
+        if (/^\d{4}-\d{2}-\d{2}$/.test(detail.date.trim())) {
+          const d = new Date(detail.date.trim() + 'T00:00:00');
+          if (!isNaN(d.getTime())) {
+            return d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+          }
+        }
+        return detail.date;
+      })();
+
+      const paymentBadge = (() => {
+        if (rawStatusLower === 'awaiting_payment' || paymentStatusLower === 'pending' || paymentStatusLower === 'pending_verification') {
+          return {
+            label: isCod ? 'DUE ON DELIVERY' : 'PENDING',
+            classes: 'bg-amber-50 text-amber-800 border-amber-200',
+          };
+        }
+        if (paymentStatusLower === 'captured' || paymentStatusLower === 'paid' || paymentStatusLower === 'success') {
+          return {
+            label: paymentStatusLower === 'captured' ? 'CAPTURED' : 'PAID',
+            classes: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+          };
+        }
+        if (paymentStatusLower === 'failed' || paymentStatusLower === 'user_dropped') {
+          return {
+            label: paymentStatusLower === 'user_dropped' ? 'USER DROPPED' : 'FAILED',
+            classes: 'bg-red-50 text-red-800 border-red-200',
+          };
+        }
+        if (paymentStatusLower.includes('refund')) {
+          return {
+            label: paymentStatusLower.replace(/_/g, ' ').toUpperCase(),
+            classes: 'bg-purple-50 text-purple-800 border-purple-200',
+          };
+        }
+        if (detail.paymentStatus) {
+          return {
+            label: detail.paymentStatus.toUpperCase(),
+            classes: 'bg-[#faf6ef] text-[#734738] border-[#d6c4b5]',
+          };
+        }
+        return {
+          label: isCod ? 'CASH ON DELIVERY' : 'PAID',
+          classes: isCod ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-emerald-50 text-emerald-800 border-emerald-200',
+        };
+      })();
+
+      return (
+        <Modal title={`Order #${detail.id}`} close={() => setDetail(null)}>
+          <p className="mb-4 sm:mb-5 text-xs sm:text-sm text-[#79695c]">
+            {detail.rawStatus === 'awaiting_payment'
+              ? 'Awaiting Payment'
+              : `Placed ${new Date(detail.createdAt).toLocaleString()}`}
+          </p>
+
+          {/* Prominent Delivery Schedule & Payment Information Cards */}
+          <div className="mb-5 sm:mb-6 grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+            {/* Delivery Schedule Card */}
+            <div className="rounded-xl border border-[#e8ded2] bg-[#faf6ef] p-3.5 sm:p-4 flex flex-col justify-between">
+              <div>
+                <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-[#9b6255] mb-1.5">
+                  <Icon name="calendar" className="!h-3.5 !w-3.5 text-[#8b6244]" />
+                  <span>Delivery Schedule</span>
+                </div>
+                <div className="flex items-center gap-2 text-sm sm:text-base font-semibold text-[#432e26]">
+                  <Icon name="calendar" className="!h-4 !w-4 text-[#8b6244] shrink-0" />
+                  <span>{formattedDeliveryDate}</span>
+                </div>
+              </div>
+              <div className="mt-2.5 pt-2 border-t border-[#ede3d7] flex items-center gap-2 text-xs sm:text-sm font-medium text-[#79695c]">
+                <Icon name="clock" className="!h-3.5 !w-3.5 text-[#8b6244] shrink-0" />
+                <span>Slot: {detail.time || 'Standard Delivery'}</span>
+              </div>
+            </div>
+
+            {/* Payment Information Card */}
+            <div className="rounded-xl border border-[#e8ded2] bg-[#faf6ef] p-3.5 sm:p-4 flex flex-col justify-between">
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-[#9b6255]">
+                    <Icon name="card" className="!h-3.5 !w-3.5 text-[#8b6244]" />
+                    <span>Payment Information</span>
+                  </div>
+                  <span className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[10px] sm:text-[11px] font-semibold tracking-wide ${paymentBadge.classes}`}>
+                    {paymentBadge.label}
+                  </span>
+                </div>
+                <div className="text-sm sm:text-base font-semibold text-[#432e26] truncate">
+                  {detail.payment || (isCod ? 'Cash on Delivery' : 'Online payment')}
+                </div>
+              </div>
+              <div className="mt-2.5 pt-2 border-t border-[#ede3d7] text-xs text-[#79695c]">
+                {(() => {
+                  if (isCod) {
+                    if (paymentStatusLower === 'paid' || paymentStatusLower === 'captured' || paymentStatusLower === 'collected') {
+                      return 'Cash collected on customer delivery';
+                    }
+                    return 'Cash to be collected on delivery';
+                  }
+
+                  if (paymentStatusLower === 'user_dropped') {
+                    return 'Customer did not complete the payment';
+                  }
+                  if (paymentStatusLower === 'failed') {
+                    return 'Online payment failed';
+                  }
+                  if (
+                    rawStatusLower === 'awaiting_payment' ||
+                    paymentStatusLower === 'pending' ||
+                    paymentStatusLower === 'pending_verification'
+                  ) {
+                    return 'Awaiting online payment confirmation';
+                  }
+                  if (
+                    paymentStatusLower === 'captured' ||
+                    paymentStatusLower === 'paid' ||
+                    paymentStatusLower === 'success'
+                  ) {
+                    return 'Online transaction verified';
+                  }
+                  if (paymentStatusLower.includes('refund')) {
+                    return 'Refund processed';
+                  }
+                  if (detail.paymentStatus) {
+                    return `Gateway reference: ${detail.paymentStatus.toUpperCase()}`;
+                  }
+                  return 'Awaiting online payment confirmation';
+                })()}
+              </div>
+            </div>
+          </div>
+
+          <div className="mb-6 sm:mb-7 grid grid-cols-3 sm:grid-cols-6 gap-2 sm:gap-3">
+            {steps.map((s, i) => {
+              const isStepCompleted = detail.rawStatus === 'awaiting_payment' ? false : detail.status >= i;
+              return (
+                <div key={s} className="text-center">
+                  <div className={`mx-auto mb-1.5 sm:mb-2 flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full border ${isStepCompleted ? 'border-[#8b634b] bg-[#8b634b] text-white' : 'border-[#d7cbbb] text-[#79695c]'}`}>
+                    {isStepCompleted ? <Icon name="check" className="!h-3.5 !w-3.5 sm:!h-4 sm:!w-4" /> : <span className="text-[10px] sm:text-xs">{i + 1}</span>}
+                  </div>
+                  <p className="px-0.5 text-[10px] sm:text-xs truncate">{s}</p>
+                </div>
+              );
+            })}
+          </div>
+          {detail.status === -1 && <p className="mb-4 sm:mb-5 rounded bg-red-50 p-3 text-xs sm:text-sm text-red-800">This order was rejected or cancelled. Please contact the bakery for help.</p>}
+          <div className="space-y-2.5 sm:space-y-3">
+            {detail.items.map(p => (
+              <div key={p.key} className="flex flex-col xs:flex-row items-start xs:items-center gap-2.5 sm:gap-4 rounded-lg bg-[#f7f1e8] p-2.5 sm:p-3">
+                <Photo src={p.image} alt={p.name} className="h-14 w-14 sm:h-16 sm:w-16 rounded object-cover shrink-0" />
+                <div className="flex-1 min-w-0">
+                  <p className="text-xs sm:text-sm font-medium truncate">{p.qty} × {p.name}</p>
+                  <p className="mt-0.5 text-[11px] sm:text-xs text-[#79695c]">{p.weight} · {p.egg}{p.message && ` · “${p.message}”`}</p>
+                </div>
+                <span className="text-xs sm:text-sm font-semibold shrink-0">{money(p.unitPrice * p.qty)}</span>
+              </div>
+            ))}
+          </div>
+          <div className="my-4 sm:my-5 grid gap-3 sm:gap-4 rounded-lg border border-[#e7ddd2] p-3 sm:p-4 text-xs sm:text-sm md:grid-cols-2">
+            <div>
+              <p className="mb-1.5 sm:mb-2 font-semibold text-[#432e26]">Delivering a little happiness to</p>
+              <p className="leading-relaxed text-[#79695c]">{detail.customer}<br />{detail.phone}<br />{detail.address}</p>
+            </div>
+            <div>
+              <p className="mb-1.5 sm:mb-2 font-semibold text-[#432e26]">Special Instructions</p>
+              <p className="leading-relaxed text-[#79695c]">{detail.instructions || 'No special instructions'}</p>
+            </div>
+          </div>
+          {detail.timeline && detail.timeline.length > 0 && (
+            <div className="my-4 rounded-lg border border-[#eee5dc] bg-[#faf6ef] p-3 sm:p-4 text-xs sm:text-sm">
+              <p className="mb-2 font-semibold text-[#432e26]">Status Timeline</p>
+              <div className="space-y-2">
+                {detail.timeline.map((entry, idx) => (
+                  <div key={idx} className="flex items-start gap-2 text-xs text-[#79695c]">
+                    <span className="h-2 w-2 rounded-full bg-[#8b634b] mt-1 shrink-0" />
+                    <div className="flex-1">
+                      <span className="font-medium text-[#432e26] capitalize">{entry.status.replace(/_/g, ' ')}</span>
+                      {entry.notes && <span className="ml-1 text-[#79695c]">· {entry.notes}</span>}
+                      <span className="block text-[11px] text-[#9b897b]">{new Date(entry.created_at).toLocaleString()}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          <div className="mb-4 sm:mb-5 border-t border-[#eee5dc] pt-3 text-xs sm:text-sm space-y-1">
+            {detail.subtotal !== undefined && <div className="flex justify-between text-[#79695c]"><span>Subtotal</span><span>{money(detail.subtotal)}</span></div>}
+            {detail.deliveryFee !== undefined && <div className="flex justify-between text-[#79695c]"><span>Delivery fee</span><span>{detail.deliveryFee === 0 ? 'FREE' : money(detail.deliveryFee)}</span></div>}
+            {detail.discount ? <div className="flex justify-between text-[#8b5943]"><span>Discount</span><span>-{money(detail.discount)}</span></div> : null}
+            <div className="flex justify-between text-base sm:text-lg font-semibold pt-1 border-t border-[#eee5dc]"><span>Total paid / payable</span><span>{money(detail.total)}</span></div>
+          </div>
+          {isAdmin ? (
+            <div className="flex flex-col xs:flex-row flex-wrap gap-2 sm:gap-3">
+              {detail.rawStatus !== 'awaiting_payment' && detail.status >= 0 && detail.status < 5 && (
+                <button disabled={updatingOrderId === detail.id} className={`${button} justify-center w-full xs:w-auto flex-1 disabled:opacity-50 disabled:cursor-not-allowed`} onClick={() => updateStatus(detail.id, detail.status + 1)}>
+                  {updatingOrderId === detail.id ? 'Updating status...' : ['Accept order', 'Mark preparing', 'Mark ready for pickup', 'Mark out for delivery', 'Mark delivered'][detail.status]}
+                </button>
+              )}
+              {detail.rawStatus !== 'awaiting_payment' && detail.status === 0 && (
+                <button disabled={updatingOrderId === detail.id} className="min-h-11 rounded-md border border-red-200 px-5 text-xs sm:text-sm text-red-800 hover:bg-red-50 justify-center w-full xs:w-auto disabled:opacity-50 disabled:cursor-not-allowed" onClick={() => updateStatus(detail.id, -1)}>
+                  Reject order
+                </button>
+              )}
+            </div>
+          ) : (
+            <button className={`${button} justify-center w-full`} onClick={() => { setCart(old => [...old, ...detail.items.map((p, i) => ({ ...p, key: `${Date.now()}-${i}`, date: '' }))]); setDetail(null); go('/cart'); notify('Your favourite treats are back in your bag.'); }}>
+              Reorder these treats
+            </button>
+          )}
+        </Modal>
+      );
+    })()}
     {newOrderAlert && (
       <div
         role="alert"
