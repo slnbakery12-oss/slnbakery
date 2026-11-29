@@ -84,6 +84,34 @@ export type Order = {
 export const money = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
 export const steps = ['Order Placed', 'Confirmed', 'Preparing', 'Ready for Pickup', 'Out for Delivery', 'Delivered'];
 export const categories = ['Birthday Cakes', 'Anniversary Cakes', 'Wedding Cakes', 'Photo Cakes', 'Chocolate Cakes', 'Butterscotch Cakes', 'Pastries', 'Cupcakes', 'Cookies', 'Breads', 'Puffs', 'Desserts'];
+
+export interface ShowcasePromotion {
+  id: string;
+  badge_text: string | null;
+  heading: string;
+  description: string | null;
+  image_url: string;
+  button_label: string;
+  button_destination: string;
+  featured_product_id: number | null;
+  display_order: number;
+  is_active: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export const DEFAULT_HERO_SLIDE: Readonly<ShowcasePromotion> = Object.freeze({
+  id: 'default-hero-slide',
+  badge_text: 'Little moments. Sweeter memories.',
+  heading: 'Made with love.\nBaked for your\nhappy moments.',
+  description: 'Handcrafted cakes and delightful bakes, made fresh every day. Because every moment deserves a little sweetness.',
+  image_url: '/images/strawberry-hero.png',
+  button_label: 'Find your sweet treat',
+  button_destination: '/shop',
+  featured_product_id: null,
+  display_order: 0,
+  is_active: true,
+});
 const img = (id: string, w = 700) => `https://images.unsplash.com/${id}?auto=format&fit=crop&w=${w}&q=85`;
 export const initialProducts: Product[] = [
   { id: 1, name: 'Strawberry Cloud Cake', price: 749, category: 'Birthday Cakes', tags: ['Photo Cakes'], image: img('photo-1464305795204-6f5bbfc7fb81'), description: 'Pillowy vanilla sponge, clouds of fresh cream, and a generous layer of juicy strawberries. A little slice of sunshine, made by hand.', rating: 4.9, bestseller: true, available: true },
