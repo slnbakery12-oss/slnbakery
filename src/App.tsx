@@ -1900,8 +1900,9 @@ export default function App() {
       if (error) {
         setCustomerOrdersError(error.message);
       } else {
+        const nonSampleOrders = liveOrders.filter(o => !o.sample);
         // Cache current order statuses to prevent duplicate toasts on non-status updates
-        liveOrders.forEach(o => {
+        nonSampleOrders.forEach(o => {
           if (o.id) {
             customerOrderStatusCacheRef.current.set(
               o.id,
@@ -1909,10 +1910,10 @@ export default function App() {
             );
           }
         });
-        setCustomerOrders(liveOrders);
+        setCustomerOrders(nonSampleOrders);
         setDetail(currentDetail => {
           if (!currentDetail) return null;
-          const fresh = liveOrders.find(o => o.id === currentDetail.id);
+          const fresh = nonSampleOrders.find(o => o.id === currentDetail.id);
           return fresh ? fresh : currentDetail;
         });
 
@@ -1920,7 +1921,7 @@ export default function App() {
         const targetId = typeof targetOrderNumber === 'string' ? targetOrderNumber : undefined;
         const activeNum = targetId || selectedTrackOrderNumber || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('slnb_track_order_number') : null);
         if (activeNum) {
-          const freshTrack = liveOrders.find(o => o.id === activeNum);
+          const freshTrack = nonSampleOrders.find(o => o.id === activeNum);
           if (freshTrack) {
             setGuestOrderResult(mapOrderToTrackedDetails(freshTrack));
           }
@@ -1959,18 +1960,19 @@ export default function App() {
       if (error) {
         setAdminOrdersError(error.message);
       } else {
+        const nonSampleOrders = liveOrders.filter(o => !o.sample);
         // Record all existing placed/active order IDs into deduplication set so they never trigger false alerts,
         // while allowing awaiting_payment orders to notify when payment is confirmed and placed.
-        liveOrders.forEach(o => {
+        nonSampleOrders.forEach(o => {
           if (o.id && o.rawStatus !== 'awaiting_payment') {
             knownOrderIdsRef.current.add(o.id);
           }
         });
-        setAdminOrders(liveOrders);
+        setAdminOrders(nonSampleOrders);
         setDetail(currentDetail => {
           if (!currentDetail) return null;
 
-          const freshOrder = liveOrders.find(
+          const freshOrder = nonSampleOrders.find(
             order => order.id === currentDetail.id
           );
 
@@ -2450,10 +2452,11 @@ export default function App() {
             total_amount?: number;
             customer_name?: string;
             status?: string;
+            is_sample?: boolean;
           };
 
-          // Ignore online payment orders that are still awaiting payment
-          if (newRecord.status === 'awaiting_payment') {
+          // Ignore sample orders and online payment orders that are still awaiting payment
+          if (newRecord.is_sample === true || newRecord.status === 'awaiting_payment') {
             return;
           }
 
@@ -2485,7 +2488,12 @@ export default function App() {
             total_amount?: number;
             customer_name?: string;
             status?: string;
+            is_sample?: boolean;
           };
+
+          if (updatedRecord.is_sample === true) {
+            return;
+          }
 
           // Alert admin when an order is updated to 'placed' (e.g. online Cashfree order verified)
           // Uses triggerAdminAlertForOrder which checks knownOrderIdsRef to prevent duplicates.
@@ -3096,14 +3104,15 @@ export default function App() {
   const isCouponValid = discount && offerActive && subtotal > 0;
   const savings = isCouponValid ? Math.round(subtotal * .1) : 0;
   const total = subtotal + delivery - savings;
-  const pending = adminOrders.filter(o => o.status === 0 && o.rawStatus !== 'awaiting_payment');
-  const newCount = adminOrders.filter(o => o.createdAt > seen && !o.sample).length;
+  const visibleAdminOrders = adminOrders.filter(o => !o.sample);
+  const pending = visibleAdminOrders.filter(o => o.status === 0 && o.rawStatus !== 'awaiting_payment');
+  const newCount = visibleAdminOrders.filter(o => o.createdAt > seen).length;
 
   const todayStr = getKolkataDate(0);
   const tomorrowStr = getKolkataDate(1);
   const next7DaysStr = getKolkataDate(7);
 
-  const activeAdminOrdersForDelivery = adminOrders.filter(o => o.status !== -1);
+  const activeAdminOrdersForDelivery = visibleAdminOrders.filter(o => o.status !== -1);
   const todayDeliveryOrders = activeAdminOrdersForDelivery.filter(o => normalizeDateStr(o.date) === todayStr);
   const tomorrowDeliveryOrders = activeAdminOrdersForDelivery.filter(o => normalizeDateStr(o.date) === tomorrowStr);
   const next7DaysDeliveryOrders = activeAdminOrdersForDelivery.filter(o => {
@@ -3120,7 +3129,7 @@ export default function App() {
   const next7DaysDeliveryCount = next7DaysDeliveryOrders.length;
   const overdueDeliveryCount = overdueDeliveryOrders.length;
 
-  const filteredAdminOrders = adminOrders.filter(o => {
+  const filteredAdminOrders = visibleAdminOrders.filter(o => {
     const q = query.trim().toLowerCase();
     const matchesQuery = !q || `${o.id} ${o.customer} ${o.phone} ${o.email || ''}`.toLowerCase().includes(q);
     const matchesStatus =
@@ -4658,7 +4667,7 @@ export default function App() {
       )}
     </div>
   );
-  const realOrders = signedIn ? customerOrders : orders.filter(o => !o.sample && o.email.toLowerCase() === profile.email.toLowerCase());
+  const realOrders = signedIn ? customerOrders.filter(o => !o.sample) : orders.filter(o => !o.sample && o.email.toLowerCase() === profile.email.toLowerCase());
   const adminTabs = ['Overview', 'Orders', 'Products', 'Categories', 'Showcase', 'Customers', 'Offers & Coupons', 'Reports', 'Settings'];
 
   return <div className="min-h-screen overflow-x-clip bg-[#fffdf9] font-sans text-[#432e26] selection:bg-[#f4ded5] [&_button]:cursor-pointer [&_button]:focus-visible:outline-none [&_button]:focus-visible:ring-2 [&_button]:focus-visible:ring-[#b77968] [&_a]:focus-visible:ring-2">
@@ -6436,7 +6445,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="mb-6 sm:mb-8 grid grid-cols-1 xs:grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">{[['Today’s revenue', money(adminOrders.filter(o => o.status !== -1 && new Date(o.createdAt).toDateString() === new Date().toDateString()).reduce((s, o) => s + o.total, 0))], ['Total orders', adminOrders.length], ['Pending orders', pending.length], ['Completed orders', adminOrders.filter(o => o.status === 5).length]].map(([label, n]) => <div key={label} className="rounded-xl border border-[#e6dace] bg-white p-4 sm:p-5"><p className="text-xs sm:text-sm text-[#79695c]">{label}</p><p className="mt-2 sm:mt-3 font-serif text-2xl sm:text-3xl">{n}</p></div>)}</div><div className="mb-6 sm:mb-8 grid gap-4 sm:gap-6 xl:grid-cols-[1.5fr_1fr]"><div className="rounded-xl border border-[#e6dace] p-4 sm:p-6 bg-white overflow-hidden"><h2 className="font-serif text-xl sm:text-2xl">A week of sweetness</h2><p className="mt-1 sm:mt-2 text-xs sm:text-sm text-[#79695c]">Order value over the last seven days</p><SalesChart orders={adminOrders} range="Weekly" /></div><div className="rounded-xl bg-[#f5ecdf] p-4 sm:p-6"><h2 className="font-serif text-xl sm:text-2xl">Customer love</h2><p className="my-2 sm:my-3 font-serif text-4xl sm:text-5xl">{new Set(adminOrders.map(o => o.email)).size}</p><p className="mb-5 sm:mb-6 text-xs sm:text-sm text-[#79695c]">Unique customers across all orders</p><h3 className="mb-3 sm:mb-4 text-sm font-medium">Bestselling bakes</h3>{products.map(p => ({ p, count: adminOrders.filter(o => o.status !== -1).flatMap(o => o.items).filter(i => i.id === p.id).reduce((s, i) => s + i.qty, 0) })).sort((a, b) => b.count - a.count).slice(0, 3).map(({ p, count }) => <div className="mb-3 flex items-center justify-between gap-3 text-xs sm:text-sm" key={p.id}><span className="truncate">{p.name}</span><span className="shrink-0 text-[#79695c]">{count} sold</span></div>)}</div></div><div className="mb-4 sm:mb-5 flex items-center justify-between"><h2 className="font-serif text-xl sm:text-2xl">Fresh from the order book</h2><a href="#/admin/orders" className="min-h-11 py-3 text-xs sm:text-sm underline">View all</a></div>{orderList(adminOrders.slice(0, 4), true)}</>}
+              <div className="mb-6 sm:mb-8 grid grid-cols-1 xs:grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">{[['Today’s revenue', money(visibleAdminOrders.filter(o => o.status !== -1 && new Date(o.createdAt).toDateString() === new Date().toDateString()).reduce((s, o) => s + o.total, 0))], ['Total orders', visibleAdminOrders.length], ['Pending orders', pending.length], ['Completed orders', visibleAdminOrders.filter(o => o.status === 5).length]].map(([label, n]) => <div key={label} className="rounded-xl border border-[#e6dace] bg-white p-4 sm:p-5"><p className="text-xs sm:text-sm text-[#79695c]">{label}</p><p className="mt-2 sm:mt-3 font-serif text-2xl sm:text-3xl">{n}</p></div>)}</div><div className="mb-6 sm:mb-8 grid gap-4 sm:gap-6 xl:grid-cols-[1.5fr_1fr]"><div className="rounded-xl border border-[#e6dace] p-4 sm:p-6 bg-white overflow-hidden"><h2 className="font-serif text-xl sm:text-2xl">A week of sweetness</h2><p className="mt-1 sm:mt-2 text-xs sm:text-sm text-[#79695c]">Order value over the last seven days</p><SalesChart orders={visibleAdminOrders} range="Weekly" /></div><div className="rounded-xl bg-[#f5ecdf] p-4 sm:p-6"><h2 className="font-serif text-xl sm:text-2xl">Customer love</h2><p className="my-2 sm:my-3 font-serif text-4xl sm:text-5xl">{new Set(visibleAdminOrders.map(o => o.email)).size}</p><p className="mb-5 sm:mb-6 text-xs sm:text-sm text-[#79695c]">Unique customers across all orders</p><h3 className="mb-3 sm:mb-4 text-sm font-medium">Bestselling bakes</h3>{products.map(p => ({ p, count: visibleAdminOrders.filter(o => o.status !== -1).flatMap(o => o.items).filter(i => i.id === p.id).reduce((s, i) => s + i.qty, 0) })).sort((a, b) => b.count - a.count).slice(0, 3).map(({ p, count }) => <div className="mb-3 flex items-center justify-between gap-3 text-xs sm:text-sm" key={p.id}><span className="truncate">{p.name}</span><span className="shrink-0 text-[#79695c]">{count} sold</span></div>)}</div></div><div className="mb-4 sm:mb-5 flex items-center justify-between"><h2 className="font-serif text-xl sm:text-2xl">Fresh from the order book</h2><a href="#/admin/orders" className="min-h-11 py-3 text-xs sm:text-sm underline">View all</a></div>{orderList(visibleAdminOrders.slice(0, 4), true)}</>}
             {path === '/admin/orders' && <>
               <div className="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
                 {heading('The heart of your bakery', 'Every order, a happy moment.', 'Accept new orders and keep your customers in the loop.')}
@@ -6584,7 +6593,7 @@ export default function App() {
                           : 'bg-[#faf6ef] text-[#734738] border border-[#e2d5c8] hover:bg-[#f2e7d8]'
                       }`}
                     >
-                      All Orders ({adminOrders.length})
+                      All Orders ({visibleAdminOrders.length})
                     </button>
                     <button
                       type="button"
@@ -7184,9 +7193,9 @@ export default function App() {
                 )}
               </>
             )}
-            {path === '/admin/customers' && <>{heading('People behind the happy moments', 'Your lovely customers.')}<div className="space-y-4">{Array.from(new Set(orders.map(o => o.email))).map(email => { const list = orders.filter(o => o.email === email); const customer = list[0]; return <div key={email} className="rounded-xl border border-[#e7ddd2] bg-white p-4 sm:p-6"><div className="flex flex-wrap justify-between gap-3"><div><h2 className="font-serif text-lg sm:text-xl">{customer.customer}</h2><p className="mt-1 sm:mt-2 text-xs sm:text-sm text-[#79695c]">{email} · {customer.phone}</p><p className="mt-1 sm:mt-2 text-xs sm:text-sm text-[#79695c]">{customer.address}</p></div><span className="text-xs sm:text-sm font-medium">{list.length} orders · {money(list.reduce((s, o) => s + (o.status === -1 ? 0 : o.total), 0))}</span></div><div className="mt-3 sm:mt-4 flex flex-wrap gap-2">{list.map(o => <button key={o.id} className="min-h-10 rounded-md bg-[#f5ecdf] px-3 text-xs sm:text-sm" onClick={() => setDetail(o)}>#{o.id} →</button>)}</div></div>; })}</div></>}
+            {path === '/admin/customers' && <>{heading('People behind the happy moments', 'Your lovely customers.')}<div className="space-y-4">{Array.from(new Set(visibleAdminOrders.map(o => o.email))).map(email => { const list = visibleAdminOrders.filter(o => o.email === email); const customer = list[0]; return <div key={email} className="rounded-xl border border-[#e7ddd2] bg-white p-4 sm:p-6"><div className="flex flex-wrap justify-between gap-3"><div><h2 className="font-serif text-lg sm:text-xl">{customer.customer}</h2><p className="mt-1 sm:mt-2 text-xs sm:text-sm text-[#79695c]">{email} · {customer.phone}</p><p className="mt-1 sm:mt-2 text-xs sm:text-sm text-[#79695c]">{customer.address}</p></div><span className="text-xs sm:text-sm font-medium">{list.length} orders · {money(list.reduce((s, o) => s + (o.status === -1 ? 0 : o.total), 0))}</span></div><div className="mt-3 sm:mt-4 flex flex-wrap gap-2">{list.map(o => <button key={o.id} className="min-h-10 rounded-md bg-[#f5ecdf] px-3 text-xs sm:text-sm" onClick={() => setDetail(o)}>#{o.id} →</button>)}</div></div>; })}</div></>}
             {path === '/admin/offers-coupons' && <>{heading('A little extra sweetness', 'Offers & coupons.')}<div className="max-w-xl rounded-xl border border-dashed border-[#b89c7e] bg-[#f8eedf] p-5 sm:p-8"><p className="text-[10px] sm:text-xs uppercase tracking-widest font-semibold text-[#8b5943]">A warm welcome</p><h2 className="my-3 sm:my-4 font-serif text-3xl sm:text-4xl">SWEET10</h2><p className="mb-5 sm:mb-6 text-xs sm:text-sm leading-6 text-[#6d5c50]">10% off the cart subtotal. Applied instantly at checkout, with no minimum spend.</p><button className={`${button} w-full xs:w-auto justify-center`} aria-pressed={offerActive} onClick={() => { setOfferActive(!offerActive); notify(`Welcome offer ${offerActive ? 'paused' : 'activated'}`); }}>{offerActive ? 'Active · Pause offer' : 'Paused · Activate offer'}</button></div></>}
-            {path === '/admin/reports' && <>{heading('The bigger picture', 'Good things, growing.')}<div className="mb-5 sm:mb-6 flex gap-2 overflow-x-auto pb-1 scrollbar-none" role="tablist" aria-label="Sales report period">{['Daily', 'Weekly', 'Monthly'].map(r => <button role="tab" aria-selected={report === r} onClick={() => setReport(r)} key={r} className={`min-h-10 sm:min-h-11 shrink-0 rounded-md px-4 sm:px-5 text-xs sm:text-sm ${report === r ? 'bg-[#754936] text-white font-medium' : 'bg-[#f4e9dd]'}`}>{r}</button>)}</div><div className="rounded-xl border border-[#e6dace] p-4 sm:p-6 bg-white overflow-hidden"><h2 className="font-serif text-xl sm:text-2xl">{report} sales</h2><SalesChart orders={orders} range={report} /></div><div className="mt-5 sm:mt-6 grid gap-3 sm:gap-4 grid-cols-1 xs:grid-cols-3">{[['Lifetime order value', money(orders.filter(o => o.status !== -1).reduce((s, o) => s + o.total, 0))], ['Total orders', orders.length], ['Average order value', money(orders.filter(o => o.status !== -1).reduce((s, o) => s + o.total, 0) / Math.max(1, orders.filter(o => o.status !== -1).length))]].map(([label, value]) => <div key={label} className="rounded-xl bg-[#f7efe5] p-4 sm:p-6"><p className="text-xs sm:text-sm text-[#79695c]">{label}</p><p className="mt-2 sm:mt-3 font-serif text-2xl sm:text-3xl">{value}</p></div>)}</div></>}
+            {path === '/admin/reports' && <>{heading('The bigger picture', 'Good things, growing.')}<div className="mb-5 sm:mb-6 flex gap-2 overflow-x-auto pb-1 scrollbar-none" role="tablist" aria-label="Sales report period">{['Daily', 'Weekly', 'Monthly'].map(r => <button role="tab" aria-selected={report === r} onClick={() => setReport(r)} key={r} className={`min-h-10 sm:min-h-11 shrink-0 rounded-md px-4 sm:px-5 text-xs sm:text-sm ${report === r ? 'bg-[#754936] text-white font-medium' : 'bg-[#f4e9dd]'}`}>{r}</button>)}</div><div className="rounded-xl border border-[#e6dace] p-4 sm:p-6 bg-white overflow-hidden"><h2 className="font-serif text-xl sm:text-2xl">{report} sales</h2><SalesChart orders={visibleAdminOrders} range={report} /></div><div className="mt-5 sm:mt-6 grid gap-3 sm:gap-4 grid-cols-1 xs:grid-cols-3">{[['Lifetime order value', money(visibleAdminOrders.filter(o => o.status !== -1).reduce((s, o) => s + o.total, 0))], ['Total orders', visibleAdminOrders.length], ['Average order value', money(visibleAdminOrders.filter(o => o.status !== -1).reduce((s, o) => s + o.total, 0) / Math.max(1, visibleAdminOrders.filter(o => o.status !== -1).length))]].map(([label, value]) => <div key={label} className="rounded-xl bg-[#f7efe5] p-4 sm:p-6"><p className="text-xs sm:text-sm text-[#79695c]">{label}</p><p className="mt-2 sm:mt-3 font-serif text-2xl sm:text-3xl">{value}</p></div>)}</div></>}
             {path === '/admin/settings' && <>{heading('Bakery workspace', 'Official Business Details & Settings.', 'Manage official bakery details, contact links, and local preferences.')}
             {!isAdminUser && (
               <div className="mb-6 max-w-2xl rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs sm:text-sm text-amber-900 leading-relaxed">

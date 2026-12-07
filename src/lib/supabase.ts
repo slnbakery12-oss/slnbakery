@@ -2032,7 +2032,7 @@ export function mapDatabaseOrderToFrontend(
     rawStatus: dbOrder.status,
     status: mapOrderStatusToStep(dbOrder.status),
     createdAt: new Date(dbOrder.created_at).getTime(),
-    sample: false,
+    sample: Boolean(dbOrder.is_sample),
   };
 }
 
@@ -2057,6 +2057,7 @@ export async function fetchCustomerOrders(): Promise<{
         payments (*),
         order_status_history (*)
       `)
+      .eq('is_sample', false)
       .order('created_at', { ascending: false });
 
     if (error) {
@@ -2144,6 +2145,7 @@ export async function fetchAdminOrders(): Promise<{
         payments (*),
         order_status_history (*)
       `)
+      .eq('is_sample', false)
       .order('created_at', { ascending: false });
 
     if (error) {
