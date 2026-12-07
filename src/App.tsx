@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
-import { categories, initialProducts, initialOrders, money, steps, defaultBusinessInfo, DEFAULT_HERO_SLIDE } from './data';
-import type { Product, CartItem, Order, BusinessInfo, ShowcasePromotion } from './data';
+import { categories, initialProducts, initialOrders, money, steps, defaultBusinessInfo, DEFAULT_HERO_SLIDE, getShowcaseCropImageStyle, normalizeShowcaseCrop } from './data';
+import type { Product, CartItem, Order, BusinessInfo, ShowcasePromotion, ShowcaseImageCrop } from './data';
+import { ShowcaseCropEditor } from './components/ShowcaseCropEditor';
 import {
   supabase,
   getCurrentSession,
@@ -118,9 +119,9 @@ function Icon({ name, className = '' }: { name: string; className?: string }) {
   };
   return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" className={`w-5 h-5 shrink-0 ${className}`} aria-hidden="true">{paths[name] || paths.cake}</svg>;
 }
-function Photo({ src, alt, className = '' }: { src: string; alt: string; className?: string }) {
+function Photo({ src, alt, className = '', style }: { src: string; alt: string; className?: string; style?: React.CSSProperties }) {
   const [failed, setFailed] = useState(false);
-  return failed ? <div className={`flex items-center justify-center bg-[#f3e5db] ${className}`} role="img" aria-label={alt}><Icon name="cake" className="!w-16 !h-16 text-[#9b6655]" /></div> : <img src={src} alt={alt} onError={() => setFailed(true)} className={className} />;
+  return failed ? <div className={`flex items-center justify-center bg-[#f3e5db] ${className}`} role="img" aria-label={alt}><Icon name="cake" className="!w-16 !h-16 text-[#9b6655]" /></div> : <img src={src} alt={alt} style={style} onError={() => setFailed(true)} className={className} />;
 }
 
 function getCustomerStatusUpdateMessage(orderNumber: string, status: string): string {
@@ -4438,6 +4439,8 @@ export default function App() {
           heading: rawHeading,
           description: rawDesc || null,
           image_url: rawImage,
+          desktop_crop: editShowcase.desktop_crop ? normalizeShowcaseCrop(editShowcase.desktop_crop) : null,
+          mobile_crop: editShowcase.mobile_crop ? normalizeShowcaseCrop(editShowcase.mobile_crop) : null,
           button_label: rawButtonLabel,
           button_destination: rawDestination,
           featured_product_id: featuredId,
@@ -4457,6 +4460,8 @@ export default function App() {
           heading: rawHeading,
           description: rawDesc || null,
           image_url: rawImage,
+          desktop_crop: editShowcase.desktop_crop ? normalizeShowcaseCrop(editShowcase.desktop_crop) : null,
+          mobile_crop: editShowcase.mobile_crop ? normalizeShowcaseCrop(editShowcase.mobile_crop) : null,
           button_label: rawButtonLabel,
           button_destination: rawDestination,
           featured_product_id: featuredId,
@@ -4928,7 +4933,7 @@ export default function App() {
 
             return (
               <section
-                className="relative isolate min-h-[440px] sm:min-h-[470px] overflow-hidden bg-[#f1e9dc] lg:min-h-[520px]"
+                className="relative overflow-hidden bg-[#f4eee3]"
                 onMouseEnter={() => setIsCarouselPaused(true)}
                 onMouseLeave={() => setIsCarouselPaused(false)}
                 onTouchStart={handleTouchStart}
@@ -4937,118 +4942,125 @@ export default function App() {
                 aria-roledescription="carousel"
                 aria-label="Homepage Showcase Promotions"
               >
-                {/* Background Showcase Photo */}
-                <Photo
-                  key={currentPromo.id}
-                  src={currentPromo.image_url || '/images/strawberry-hero.png'}
-                  alt={currentPromo.heading || 'Bakery showcase treat'}
-                  className="absolute inset-0 -z-20 h-full w-full object-cover object-[65%_58%] md:object-[center_58%] transition-opacity duration-700 ease-in-out"
-                />
+                <div className="mx-auto max-w-[1360px] px-4 pt-4 pb-7 sm:px-6 sm:py-10 lg:px-12 lg:py-12">
+                  <div className="grid items-center gap-5 sm:gap-8 lg:grid-cols-[1.08fr_0.92fr] lg:gap-12">
+                    {/* Framed Showcase Photo (Top on mobile, Right on desktop) */}
+                    <div className="order-1 lg:order-2">
+                      <div className="relative overflow-hidden rounded-2xl border border-[#e3d7c9] bg-[#ebe2d5] shadow-sm aspect-[16/10] sm:aspect-[16/9] lg:aspect-[5/4]">
+                        <Photo
+                          key={`${currentPromo.id}-mobile`}
+                          src={currentPromo.image_url || '/images/strawberry-hero.png'}
+                          alt={currentPromo.heading || 'Bakery showcase treat'}
+                          style={getShowcaseCropImageStyle(currentPromo.mobile_crop)}
+                          className="h-full w-full object-cover transition-opacity duration-700 ease-in-out lg:hidden"
+                        />
+                        <Photo
+                          key={`${currentPromo.id}-desktop`}
+                          src={currentPromo.image_url || '/images/strawberry-hero.png'}
+                          alt={currentPromo.heading || 'Bakery showcase treat'}
+                          style={getShowcaseCropImageStyle(currentPromo.desktop_crop)}
+                          className="hidden h-full w-full object-cover transition-opacity duration-700 ease-in-out lg:block"
+                        />
 
-                {/* Warm Gradient Vignette for Readability */}
-                <div className="absolute inset-0 -z-10 bg-gradient-to-r from-[#f4eee3] via-[#f4eee3]/90 to-transparent md:via-[#f4eee3]/75 md:to-transparent" />
-
-                {/* Showcase Slide Content */}
-                <div className="mx-auto max-w-[1360px] px-4 py-10 sm:px-6 sm:py-16 md:py-20 lg:px-14">
-                  <div className="max-w-[540px]">
-                    {currentPromo.badge_text && (
-                      <p className="mb-3 sm:mb-5 flex items-center gap-2 sm:gap-3 text-[11px] sm:text-xs font-medium uppercase tracking-[.2em] sm:tracking-[.23em] text-[#865b43]">
-                        <span className="h-px w-5 sm:w-7 bg-[#ad8567]" /> {currentPromo.badge_text}
-                      </p>
-                    )}
-
-                    <h1 className="font-serif text-3xl xs:text-4xl sm:text-5xl md:text-[56px] lg:text-[68px] leading-[1.1] tracking-tight text-[#3b2a22]">
-                      {headingContent}
-                    </h1>
-
-                    {currentPromo.description && (
-                      <p className="mb-6 sm:mb-7 mt-4 sm:mt-6 max-w-[380px] text-xs sm:text-sm leading-6 sm:leading-7 text-[#685347]">
-                        {currentPromo.description}
-                      </p>
-                    )}
-
-                    <div className="flex flex-wrap items-center gap-3">
-                      <button
-                        onClick={() => handleShowcaseCtaClick(currentPromo)}
-                        className={`${button} w-full xs:w-auto min-h-12 justify-center shadow-xs hover:shadow-md transition`}
-                      >
-                        {currentPromo.button_label || 'Find your sweet treat'}{' '}
-                        <Icon name="arrow" className="ml-3 sm:ml-4 !h-4 !w-4" />
-                      </button>
+                        {hasMultipleSlides && (
+                          <>
+                            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-[#2a1c15]/35 to-transparent" />
+                            <button
+                              type="button"
+                              onClick={handlePrevSlide}
+                              aria-label="Previous showcase slide"
+                              className="absolute left-2.5 sm:left-3.5 bottom-2.5 sm:bottom-3.5 z-10 flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-[#fffcf8]/90 text-[#734738] shadow-sm backdrop-blur-xs border border-[#e4d8cc] hover:bg-white hover:scale-105 active:scale-95 transition focus:outline-none focus:ring-2 focus:ring-[#8c5b43]"
+                            >
+                              <Icon name="chevron-left" className="!h-4 !w-4 sm:!h-5 sm:!w-5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleNextSlide}
+                              aria-label="Next showcase slide"
+                              className="absolute right-2.5 sm:right-3.5 bottom-2.5 sm:bottom-3.5 z-10 flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-[#fffcf8]/90 text-[#734738] shadow-sm backdrop-blur-xs border border-[#e4d8cc] hover:bg-white hover:scale-105 active:scale-95 transition focus:outline-none focus:ring-2 focus:ring-[#8c5b43]"
+                            >
+                              <Icon name="chevron-right" className="!h-4 !w-4 sm:!h-5 sm:!w-5" />
+                            </button>
+                            <div
+                              className="absolute bottom-3 sm:bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-1.5 z-10 bg-[#fffcf8]/80 backdrop-blur-xs px-2.5 py-1 rounded-full border border-[#e2d5c8]/70 shadow-xs"
+                              role="tablist"
+                              aria-label="Showcase slide indicators"
+                            >
+                              {activeHeroSlides.map((slide, idx) => (
+                                <button
+                                  key={slide.id}
+                                  type="button"
+                                  role="tab"
+                                  aria-selected={idx === activeSlideIndex}
+                                  aria-label={`Go to showcase slide ${idx + 1} of ${activeHeroSlides.length}`}
+                                  onClick={() => setActiveSlideIndex(idx)}
+                                  className={`transition-all duration-300 rounded-full ${
+                                    idx === activeSlideIndex
+                                      ? 'h-2 w-6 bg-[#8c5b43] shadow-xs'
+                                      : 'h-2 w-2 bg-[#b4a28b]/80 hover:bg-[#8c5b43]/70'
+                                  }`}
+                                />
+                              ))}
+                            </div>
+                          </>
+                        )}
+                      </div>
                     </div>
 
-                    {/* Social proof strip */}
-                    <div className="mt-6 sm:mt-7 flex items-center gap-3">
-                      <div className="flex -space-x-2">
-                        {['photo-1534528741775-53994a69daeb', 'photo-1506794778202-cad84cf45f1d', 'photo-1517841905240-472988babdf9'].map((id, i) => (
-                          <Photo
-                            key={id}
-                            src={`https://images.unsplash.com/${id}?w=80&h=80&fit=crop&crop=faces`}
-                            alt={`Happy customer ${i + 1}`}
-                            className="h-8 w-8 rounded-full border-2 border-[#fff8ed] object-cover"
-                          />
-                        ))}
-                      </div>
-                      <div className="text-xs">
-                        <span className="tracking-widest text-[#946a37]">★★★★★</span>
-                        <p className="mt-0.5 sm:mt-1 text-[#685347] text-[11px] sm:text-xs">
-                          Loved by 2,000+ happy customers
+                    {/* Editorial Copy (Clean cream surface below photo on mobile, Left on desktop) */}
+                    <div className="order-2 lg:order-1 max-w-[560px]">
+                      {currentPromo.badge_text && (
+                        <p className="mb-2.5 sm:mb-4 flex items-center gap-2 sm:gap-3 text-[11px] sm:text-xs font-medium uppercase tracking-[.2em] sm:tracking-[.22em] text-[#865b43]">
+                          <span className="h-px w-5 sm:w-7 bg-[#ad8567]" /> {currentPromo.badge_text}
                         </p>
+                      )}
+
+                      <h1 className="font-serif text-[32px] xs:text-[38px] sm:text-5xl lg:text-[60px] leading-[1.08] tracking-[-0.02em] text-[#3b2a22]">
+                        {headingContent}
+                      </h1>
+
+                      {currentPromo.description && (
+                        <p className="mt-3 sm:mt-5 mb-5 sm:mb-7 max-w-[46ch] text-sm sm:text-[15px] leading-6 sm:leading-7 text-[#5e4a3f]">
+                          {currentPromo.description}
+                        </p>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-3">
+                        <button
+                          onClick={() => handleShowcaseCtaClick(currentPromo)}
+                          className={`${button} w-full sm:w-auto min-h-12 justify-center shadow-xs hover:shadow-md transition`}
+                        >
+                          {currentPromo.button_label || 'Find your sweet treat'}{' '}
+                          <Icon name="arrow" className="ml-3 sm:ml-4 !h-4 !w-4" />
+                        </button>
+                      </div>
+
+                      {/* Social proof strip */}
+                      <div className="mt-5 sm:mt-7 flex items-center gap-3">
+                        <div className="flex -space-x-2 shrink-0">
+                          {['photo-1534528741775-53994a69daeb', 'photo-1506794778202-cad84cf45f1d', 'photo-1517841905240-472988babdf9'].map((id, i) => (
+                            <Photo
+                              key={id}
+                              src={`https://images.unsplash.com/${id}?w=80&h=80&fit=crop&crop=faces`}
+                              alt={`Happy customer ${i + 1}`}
+                              className="h-8 w-8 rounded-full border-2 border-[#fff8ed] object-cover"
+                            />
+                          ))}
+                        </div>
+                        <div className="text-xs min-w-0">
+                          <span className="tracking-widest text-[#946a37]">★★★★★</span>
+                          <p className="mt-0.5 text-[#5e4a3f] text-[11px] sm:text-xs">
+                            Loved by 2,000+ happy customers
+                          </p>
+                        </div>
                       </div>
                     </div>
                   </div>
                 </div>
-
-                {/* Multiple Slides: Interactive Carousel Controls (Previous / Next) */}
-                {hasMultipleSlides && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={handlePrevSlide}
-                      aria-label="Previous showcase slide"
-                      className="absolute left-3 sm:left-5 top-1/2 -translate-y-1/2 flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-full bg-[#fffcf8]/85 text-[#734738] shadow-sm backdrop-blur-xs border border-[#e4d8cc] hover:bg-white hover:scale-105 active:scale-95 transition focus:outline-none focus:ring-2 focus:ring-[#8c5b43]"
-                    >
-                      <Icon name="chevron-left" className="!h-5 !w-5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleNextSlide}
-                      aria-label="Next showcase slide"
-                      className="absolute right-3 sm:right-5 top-1/2 -translate-y-1/2 flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-full bg-[#fffcf8]/85 text-[#734738] shadow-sm backdrop-blur-xs border border-[#e4d8cc] hover:bg-white hover:scale-105 active:scale-95 transition focus:outline-none focus:ring-2 focus:ring-[#8c5b43]"
-                    >
-                      <Icon name="chevron-right" className="!h-5 !w-5" />
-                    </button>
-                  </>
-                )}
-
-                {/* Clickable Slide Indicators (Only when multiple active slides exist) */}
-                {hasMultipleSlides && (
-                  <div
-                    className="absolute bottom-4 sm:bottom-5 left-1/2 flex -translate-x-1/2 items-center gap-2 z-10 bg-[#fffcf8]/60 backdrop-blur-xs px-3 py-1.5 rounded-full border border-[#e2d5c8]/60 shadow-xs"
-                    role="tablist"
-                    aria-label="Showcase slide indicators"
-                  >
-                    {activeHeroSlides.map((slide, idx) => (
-                      <button
-                        key={slide.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={idx === activeSlideIndex}
-                        aria-label={`Go to showcase slide ${idx + 1} of ${activeHeroSlides.length}`}
-                        onClick={() => setActiveSlideIndex(idx)}
-                        className={`transition-all duration-300 rounded-full ${
-                          idx === activeSlideIndex
-                            ? 'h-2 w-7 bg-[#8c5b43] shadow-xs'
-                            : 'h-2 w-2 bg-[#b4a28b]/70 hover:bg-[#8c5b43]/70'
-                        }`}
-                      />
-                    ))}
-                  </div>
-                )}
               </section>
             );
           })()}
-          <div className="border-y border-[#e7dfd3] bg-[#faf6ef]"><div className="mx-auto grid max-w-[1280px] grid-cols-1 xs:grid-cols-2 md:grid-cols-4 gap-3 sm:gap-5 px-4 sm:px-6 py-4 sm:py-5">{[['cake', 'Baked fresh, every day', 'No shortcuts. Just real ingredients.'], ['leaf', 'Made with the good stuff', 'Quality you can taste in every bite.'], ['truck', 'Happiness, delivered', 'Carefully packed. Right on time.'], ['heart', 'A little love in every bite', 'Handcrafted for your special moments.']].map(([icon, title, sub]) => <div key={title} className="flex items-center justify-start xs:justify-center gap-3 p-1"><Icon name={icon} className="!h-6 !w-6 sm:!h-7 sm:!w-7 shrink-0 text-[#8e7651]" /><div className="min-w-0"><p className="text-xs sm:text-sm font-semibold truncate">{title}</p><p className="mt-0.5 hidden text-xs text-[#796a5b] lg:block">{sub}</p></div></div>)}</div></div>
+          <div className="border-y border-[#e7dfd3] bg-[#faf6ef]"><div className="mx-auto grid max-w-[1280px] grid-cols-2 md:grid-cols-4 gap-3 sm:gap-5 px-4 sm:px-6 py-3.5 sm:py-5">{[['cake', 'Baked fresh, every day', 'No shortcuts. Just real ingredients.'], ['leaf', 'Made with the good stuff', 'Quality you can taste in every bite.'], ['truck', 'Happiness, delivered', 'Carefully packed. Right on time.'], ['heart', 'A little love in every bite', 'Handcrafted for your special moments.']].map(([icon, title, sub]) => <div key={title} className="flex items-center justify-start md:justify-center gap-2.5 sm:gap-3 p-1"><Icon name={icon} className="!h-5 !w-5 sm:!h-7 sm:!w-7 shrink-0 text-[#8e7651]" /><div className="min-w-0"><p className="text-xs sm:text-sm font-semibold leading-tight">{title}</p><p className="mt-0.5 hidden text-xs text-[#796a5b] lg:block">{sub}</p></div></div>)}</div></div>
           <section className="mx-auto max-w-[1360px] px-4 sm:px-6 py-10 sm:py-14 lg:px-12"><div className="text-center"><p className="mb-2 text-[10px] sm:text-xs font-semibold uppercase tracking-[.2em] text-[#9b6255]">There’s something for every craving</p><h2 className="font-serif text-2xl xs:text-3xl sm:text-4xl">What are you celebrating?</h2><p className="mt-2 sm:mt-3 text-xs sm:text-sm text-[#79695c]">Big occasions or just-because days. Find your perfect treat.</p></div><div className="mt-7 sm:mt-9 grid grid-cols-2 xs:grid-cols-3 md:grid-cols-6 gap-3 sm:gap-5 md:gap-8">{categoriesList.slice(0, 6).map((c, i) => <button key={c} onClick={() => shop(c)} className="group text-center min-w-0"><div className="mx-auto aspect-square w-full max-w-[110px] xs:max-w-[130px] sm:max-w-[148px] overflow-hidden rounded-full bg-[#f2e5dd] p-1.5 ring-1 ring-[#e7dace] ring-offset-2 sm:ring-offset-4 ring-offset-[#fffdf9]"><Photo src={products[[0, 3, 1, 4, 6, 5][i % 6]]?.image || initialProducts[i % initialProducts.length]?.image} alt={c} className="h-full w-full rounded-full object-cover transition duration-500 group-hover:scale-110" /></div><p className="mt-3 sm:mt-5 text-xs sm:text-sm font-medium truncate">{c}</p></button>)}</div></section>
           <section className="mx-auto max-w-[1360px] px-4 sm:px-6 pb-10 sm:pb-14 pt-2 lg:px-12"><div className="mb-5 sm:mb-7 flex flex-col xs:flex-row xs:items-end justify-between gap-3"><div><p className="mb-1.5 sm:mb-2 text-[10px] sm:text-xs font-semibold uppercase tracking-[.2em] text-[#9b6255]">The ones everyone loves</p><h2 className="font-serif text-2xl xs:text-3xl sm:text-4xl">Baked to be bestsellers</h2><p className="mt-1.5 sm:mt-3 text-xs sm:text-sm text-[#79695c]">Tried, tasted, and loved. Your next favourite is right here.</p></div><button onClick={() => shop()} className="flex min-h-11 shrink-0 items-center gap-2 text-sm sm:text-base underline decoration-[#b9a18d] underline-offset-4">View all treats <Icon name="arrow" className="!h-4 !w-4" /></button></div><div className="grid grid-cols-1 xs:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 lg:gap-6">{products.filter(p => p.bestseller).slice(0, 4).map(p => <ProductCard key={p.id} product={p} isWished={wishlist.includes(p.id)} onOpen={openProduct} onToggleWishlist={toggleWishlist} onAddToCart={addToCart} />)}</div></section>
           <section className="mx-auto grid max-w-[1360px] gap-4 sm:gap-6 px-4 sm:px-6 pb-10 sm:pb-14 md:grid-cols-2 lg:px-12">{[['Little treats. Big smiles.', 'A box full of happiness, just for you.', 'Cupcakes', products[4]?.image || initialProducts[4].image], ['For your forever kind of love.', 'Celebrate your beautiful story with a beautiful cake.', 'Anniversary Cakes', products[3]?.image || initialProducts[3].image]].map(([title, sub, cat, image], i) => <div key={title} className={`flex flex-col-reverse xs:flex-row min-h-[200px] sm:min-h-[230px] items-stretch xs:items-center overflow-hidden rounded-xl ${i ? 'bg-[#f4e5de]' : 'bg-[#edf0e5]'}`}><div className="z-10 w-full xs:w-3/5 p-5 sm:p-7"><p className="mb-2 sm:mb-3 text-[10px] sm:text-xs uppercase tracking-widest">{i ? 'Made for your moments' : 'Happiness in a little box'}</p><h3 className="font-serif text-xl sm:text-2xl md:text-3xl leading-tight">{title}</h3><p className="mb-3 sm:mb-4 mt-2 sm:mt-3 text-xs sm:text-sm text-[#6d5c50]">{sub}</p><button className="min-h-11 text-xs sm:text-sm font-semibold underline underline-offset-4" onClick={() => shop(cat)}>Explore collection →</button></div><div className="w-full xs:w-2/5 h-44 xs:h-full xs:min-h-[230px] shrink-0"><Photo src={image} alt={cat} className="h-full w-full object-cover" /></div></div>)}</section>
@@ -6942,6 +6954,8 @@ export default function App() {
                             heading: '',
                             description: '',
                             image_url: '',
+                            desktop_crop: null,
+                            mobile_crop: null,
                             button_label: 'Explore Treats',
                             button_destination: '/shop',
                             featured_product_id: null,
@@ -8545,7 +8559,7 @@ export default function App() {
                     notify(`Image upload failed: ${error?.message || 'Unknown error'}`);
                     return;
                   }
-                  setEditShowcase(prev => (prev ? { ...prev, image_url: publicUrl } : prev));
+                  setEditShowcase(prev => (prev ? { ...prev, image_url: publicUrl, desktop_crop: null, mobile_crop: null } : prev));
                   notify('Promotional image uploaded and connected!');
                 } catch (err: unknown) {
                   const msg = err instanceof Error ? err.message : 'Upload failed.';
@@ -8557,6 +8571,26 @@ export default function App() {
               }}
             />
           </Field>
+
+          {editShowcase.image_url && (
+            <ShowcaseCropEditor
+              imageUrl={editShowcase.image_url}
+              heading={editShowcase.heading}
+              desktopCrop={editShowcase.desktop_crop}
+              mobileCrop={editShowcase.mobile_crop}
+              disabled={isSavingShowcase || isUploadingShowcaseImage}
+              onChange={(target: 'desktop' | 'mobile', crop: ShowcaseImageCrop) => {
+                setEditShowcase(prev =>
+                  prev
+                    ? {
+                        ...prev,
+                        [target === 'desktop' ? 'desktop_crop' : 'mobile_crop']: crop,
+                      }
+                    : prev
+                );
+              }}
+            />
+          )}
 
           {/* CTA & Destination */}
           <div className="grid gap-3 sm:gap-4 md:grid-cols-2">

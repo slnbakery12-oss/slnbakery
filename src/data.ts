@@ -85,12 +85,51 @@ export const money = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}
 export const steps = ['Order Placed', 'Confirmed', 'Preparing', 'Ready for Pickup', 'Out for Delivery', 'Delivered'];
 export const categories = ['Birthday Cakes', 'Anniversary Cakes', 'Wedding Cakes', 'Photo Cakes', 'Chocolate Cakes', 'Butterscotch Cakes', 'Pastries', 'Cupcakes', 'Cookies', 'Breads', 'Puffs', 'Desserts'];
 
+export interface ShowcaseImageCrop {
+  x: number;
+  y: number;
+  zoom: number;
+}
+
+export const DEFAULT_SHOWCASE_CROP: Readonly<ShowcaseImageCrop> = Object.freeze({
+  x: 50,
+  y: 50,
+  zoom: 1,
+});
+
+export function normalizeShowcaseCrop(crop?: Partial<ShowcaseImageCrop> | null): ShowcaseImageCrop {
+  const clamp = (val: unknown, min: number, max: number, fallback: number) => {
+    const num = typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+    return Math.min(max, Math.max(min, Number(num.toFixed(2))));
+  };
+  return {
+    x: clamp(crop?.x, 0, 100, DEFAULT_SHOWCASE_CROP.x),
+    y: clamp(crop?.y, 0, 100, DEFAULT_SHOWCASE_CROP.y),
+    zoom: clamp(crop?.zoom, 1, 2.5, DEFAULT_SHOWCASE_CROP.zoom),
+  };
+}
+
+export function getShowcaseCropImageStyle(crop?: Partial<ShowcaseImageCrop> | null): {
+  objectPosition: string;
+  transform: string;
+  transformOrigin: string;
+} {
+  const { x, y, zoom } = normalizeShowcaseCrop(crop);
+  return {
+    objectPosition: `${x}% ${y}%`,
+    transform: zoom > 1 ? `scale(${zoom})` : 'none',
+    transformOrigin: `${x}% ${y}%`,
+  };
+}
+
 export interface ShowcasePromotion {
   id: string;
   badge_text: string | null;
   heading: string;
   description: string | null;
   image_url: string;
+  desktop_crop?: ShowcaseImageCrop | null;
+  mobile_crop?: ShowcaseImageCrop | null;
   button_label: string;
   button_destination: string;
   featured_product_id: number | null;
@@ -106,6 +145,8 @@ export const DEFAULT_HERO_SLIDE: Readonly<ShowcasePromotion> = Object.freeze({
   heading: 'Made with love.\nBaked for your\nhappy moments.',
   description: 'Handcrafted cakes and delightful bakes, made fresh every day. Because every moment deserves a little sweetness.',
   image_url: '/images/strawberry-hero.png',
+  desktop_crop: null,
+  mobile_crop: null,
   button_label: 'Find your sweet treat',
   button_destination: '/shop',
   featured_product_id: null,

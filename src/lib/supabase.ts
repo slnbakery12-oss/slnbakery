@@ -1,7 +1,8 @@
 import { createClient } from '@supabase/supabase-js';
 import type { Session, User, AuthError } from '@supabase/supabase-js';
-import type { Product, BusinessInfo, ProductVariant, Order, CartItem, ShowcasePromotion } from '../data';
-export type { ShowcasePromotion };
+import type { Product, BusinessInfo, ProductVariant, Order, CartItem, ShowcasePromotion, ShowcaseImageCrop } from '../data';
+import { normalizeShowcaseCrop } from '../data';
+export type { ShowcasePromotion, ShowcaseImageCrop };
 
 export type { Session, User, AuthError };
 
@@ -2379,6 +2380,8 @@ export interface CreateShowcasePromotionInput {
   heading: string;
   description?: string | null;
   image_url: string;
+  desktop_crop?: ShowcaseImageCrop | null;
+  mobile_crop?: ShowcaseImageCrop | null;
   button_label?: string;
   button_destination?: string;
   featured_product_id?: number | null;
@@ -2391,11 +2394,21 @@ export interface UpdateShowcasePromotionInput {
   heading?: string;
   description?: string | null;
   image_url?: string;
+  desktop_crop?: ShowcaseImageCrop | null;
+  mobile_crop?: ShowcaseImageCrop | null;
   button_label?: string;
   button_destination?: string;
   featured_product_id?: number | null;
   display_order?: number;
   is_active?: boolean;
+}
+
+function mapShowcasePromotionRecord(row: ShowcasePromotion): ShowcasePromotion {
+  return {
+    ...row,
+    desktop_crop: row.desktop_crop ? normalizeShowcaseCrop(row.desktop_crop) : null,
+    mobile_crop: row.mobile_crop ? normalizeShowcaseCrop(row.mobile_crop) : null,
+  };
 }
 
 /**
@@ -2422,7 +2435,7 @@ export async function fetchActiveShowcasePromotions(): Promise<{
       return { promotions: [], error: new Error(error.message || 'Failed to fetch active promotions.') };
     }
 
-    return { promotions: (data as ShowcasePromotion[]) || [], error: null };
+    return { promotions: ((data as ShowcasePromotion[]) || []).map(mapShowcasePromotionRecord), error: null };
   } catch (err) {
     return {
       promotions: [],
@@ -2454,7 +2467,7 @@ export async function fetchAllShowcasePromotionsAdmin(): Promise<{
       return { promotions: [], error: new Error(error.message || 'Failed to fetch promotions for admin.') };
     }
 
-    return { promotions: (data as ShowcasePromotion[]) || [], error: null };
+    return { promotions: ((data as ShowcasePromotion[]) || []).map(mapShowcasePromotionRecord), error: null };
   } catch (err) {
     return {
       promotions: [],
@@ -2492,6 +2505,8 @@ export async function createShowcasePromotion(
       heading: cleanHeading,
       description: input.description ? input.description.trim() : null,
       image_url: cleanImageUrl,
+      desktop_crop: input.desktop_crop ? normalizeShowcaseCrop(input.desktop_crop) : null,
+      mobile_crop: input.mobile_crop ? normalizeShowcaseCrop(input.mobile_crop) : null,
       button_label: (input.button_label || 'Explore Treats').trim(),
       button_destination: (input.button_destination || '/shop').trim(),
       featured_product_id: typeof input.featured_product_id === 'number' ? input.featured_product_id : null,
@@ -2509,7 +2524,7 @@ export async function createShowcasePromotion(
       return { promotion: null, error: new Error(error.message || 'Failed to create promotion.') };
     }
 
-    return { promotion: data as ShowcasePromotion, error: null };
+    return { promotion: mapShowcasePromotionRecord(data as ShowcasePromotion), error: null };
   } catch (err) {
     return {
       promotion: null,
@@ -2552,6 +2567,12 @@ export async function updateShowcasePromotion(
       if (!img) return { promotion: null, error: new Error('Promotion image URL cannot be empty.') };
       payload.image_url = img;
     }
+    if (updates.desktop_crop !== undefined) {
+      payload.desktop_crop = updates.desktop_crop ? normalizeShowcaseCrop(updates.desktop_crop) : null;
+    }
+    if (updates.mobile_crop !== undefined) {
+      payload.mobile_crop = updates.mobile_crop ? normalizeShowcaseCrop(updates.mobile_crop) : null;
+    }
     if (updates.button_label !== undefined) payload.button_label = updates.button_label.trim() || 'Explore Treats';
     if (updates.button_destination !== undefined) payload.button_destination = updates.button_destination.trim() || '/shop';
     if (updates.featured_product_id !== undefined) payload.featured_product_id = updates.featured_product_id;
@@ -2569,7 +2590,7 @@ export async function updateShowcasePromotion(
       return { promotion: null, error: new Error(error.message || 'Failed to update promotion.') };
     }
 
-    return { promotion: data as ShowcasePromotion, error: null };
+    return { promotion: mapShowcasePromotionRecord(data as ShowcasePromotion), error: null };
   } catch (err) {
     return {
       promotion: null,
